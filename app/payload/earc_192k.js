@@ -3,7 +3,7 @@
 /*
  * LG webOS eARC 192 kHz Passthrough Unlocker (earc_192k.js)
  * Universal webOS 4.5 through webOS 26 (C9 / CX / C1 / C2 / C3 / C4 / G4 / G5).
- * Strict Node.js 0.12+ / ES5-compatible syntax â€” zero external packages, zero python3 required.
+ * Strict Node.js 0.12+ / ES5-compatible syntax — zero external packages, zero python3 required.
  */
 var fs = require('fs');
 var path = require('path');
@@ -12,7 +12,7 @@ var cp = require('child_process');
 var os = require('os');
 var zlib = require('zlib');
 
-var VERSION = "1.0.8";
+var VERSION = "1.0.9";
 var APP_ID = "io.earc192k.unlock";
 var STATE_DIR = "/var/lib/earc-192k";
 var RUN_PRIMARY = "/run/earc-192k";
@@ -688,15 +688,18 @@ function discoverPortsDetailed() {
   var out = [];
   var phantoms = {};
   var seenPhys = {};
+  var metaByIndex = {};
   for (i = 0; i < raw.length; i++) {
     var idx2 = raw[i][0];
     var rw2 = raw[i][1];
     var act2 = raw[i][2];
     var phys = null;
+    var meta2 = null;
     try {
       var edid = parseEdidText(fs.readFileSync(rw2));
       if (edid) {
-        phys = inspectEdidCta(edid).physPort;
+        meta2 = inspectEdidCta(edid);
+        phys = meta2.physPort;
       }
     } catch (e2) {}
     var matchesSlot = (phys !== null && phys === (idx2 + 1));
@@ -709,9 +712,12 @@ function discoverPortsDetailed() {
     if (phys !== null) {
       seenPhys[phys] = true;
     }
+    if (meta2) {
+      metaByIndex[idx2] = meta2;
+    }
     out.push([idx2, rw2]);
   }
-  return { ports: out, phantoms: phantoms };
+  return { ports: out, phantoms: phantoms, metaByIndex: metaByIndex };
 }
 
 function discoverPorts() {
@@ -1363,11 +1369,11 @@ function unloadAvrModule(forceOnTimeout) {
 }
 
 function readAvrSysfsParam(name) {
+  var p = "/sys/module/" + AVR_MOD_NAME + "/parameters/" + name;
   try {
-    var p = "/sys/module/" + AVR_MOD_NAME + "/parameters/" + name;
-    if (!existsSyncSafe(p)) return null;
     return fs.readFileSync(p, 'utf8').trim();
   } catch (e) {
+    if (e && e.code === 'ENOENT') return undefined;
     return null;
   }
 }
@@ -1541,11 +1547,15 @@ function readOutputArcChannels(aud) {
 
 // GX DTS-HD input recovery. Keep this in the single-file boot payload.
 var GX_KERNEL = "4.4.84-219.jcl4tvmr.6";
-var GX_MODULE_SHA256 = "0d635e13f14ac7bec9c0bedbc28731e7541cc86590ea1077d0897c460cdd6e15";
+var GX_MODULE_SHA256 = "047fb9f224650b98cb634dc2995e37ed04d06c59c17ecfa60e421d2f4e24441f";
 var GX_IMAGE_SHA256 = "f93b7ad963f071ae8812274d9a261ee4c1661697be140deea6bbd260e003bed0";
 var GX_PATH = "/proc/lg/hdmi20/";
 var GX_OWNER = path.join(RUN_PRIMARY, "gx-dts.json");
-var gx = { next: 0, phase: "idle", guard: null, port: null, verified: null };
+var gx = {
+  next: 0, phase: "idle", guard: null, port: null, verified: null,
+  justStopped: false, postStopUntil: 0, pendingResetId: null, pendingResetAt: 0,
+  routeAt: 0, routeConfirmedAt: 0, routeEvGen: 0, routeFail: 0
+};
 
 function gxRead(file) {
   return fs.readFileSync(file, "utf8");
@@ -1582,12 +1592,26 @@ function gxLine() {
   return Number(/\[(\d+)\]/.exec(gxRead(GX_PATH + "line_aud"))[1]);
 }
 
-function gxOwned(id) {
+function gxOwnerCheck(id) {
+  var raw;
   try {
-    return JSON.parse(gxRead(GX_OWNER)).id === id;
+    raw = gxRead(GX_OWNER);
   } catch (e) {
-    return false;
+    if (e && e.code === "ENOENT") return "not_owned";
+    return "error";
   }
+  if (raw === null || raw === undefined) return "not_owned";
+  try {
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") return "error";
+    return parsed.id === id ? "owned" : "not_owned";
+  } catch (e2) {
+    return "error";
+  }
+}
+
+function gxOwned(id) {
+  return gxOwnerCheck(id) === "owned";
 }
 
 function gxControlsMatch(type, hbr, channels) {
@@ -1595,24 +1619,93 @@ function gxControlsMatch(type, hbr, channels) {
   return values[0] === 0 && values[1] === type && values[2] === hbr && values[3] === channels;
 }
 
+function gxWithResetLock(fn) {
+  var lockPath = null;
+  if (typeof acquireLockFile === "function" && typeof releaseLockFile === "function" &&
+      typeof getRunDir === "function") {
+    try {
+      lockPath = acquireLockFile(path.join(getRunDir(), "gx-reset.lock"), 500);
+    } catch (e) {
+      return "failed";
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (lockPath) releaseLockFile(lockPath);
+  }
+}
+
+function gxResetState(id, onBeforeUnlink) {
+  var st0 = gxOwnerCheck(id);
+  if (st0 === "not_owned") return "not_owned";
+  if (st0 === "error") return "failed";
+  return gxWithResetLock(function () {
+    var st = gxOwnerCheck(id);
+    if (st === "not_owned") return "not_owned";
+    if (st === "error") return "failed";
+    try {
+      var lease = JSON.parse(gxRead(GX_OWNER));
+      if (lease.id !== id) return "not_owned";
+      if (lease.stage === "probe" && gxLine() === 4) gxWrite(GX_PATH + "line_aud", "0\n");
+      if (lease.stage === "active") {
+        var cur = gxValues();
+        var changed = false;
+        if (cur[2] === 2) { gxControl(34, 0); changed = true; }
+        if (cur[1] === 2) { gxControl(28, 0); changed = true; }
+        if (cur[3] === 8) { gxControl(30, 0); changed = true; }
+        if (changed) {
+          var v = gxValues();
+          if (v[1] === 2 || v[2] === 2 || v[3] === 8) return "failed";
+        }
+      }
+      if (typeof onBeforeUnlink === "function") {
+        try { onBeforeUnlink(); } catch (eCb) {}
+      }
+      if (gxOwnerCheck(id) === "owned") fs.unlinkSync(GX_OWNER);
+      return "owned_reset";
+    } catch (e) {
+      return "failed";
+    }
+  });
+}
+
 function gxReset(id) {
-  if (!gxOwned(id)) return true;
+  return gxResetState(id) !== "failed";
+}
+var gxResetDefault = gxReset;
+
+function gxRetryPendingReset(now) {
+  if (!gx.pendingResetId) return false;
+  if (now >= (gx.pendingResetAt || 0)) {
+    if (gxReset(gx.pendingResetId)) {
+      gx.pendingResetId = null;
+      gx.pendingResetAt = 0;
+      gx.justStopped = true;
+      gx.postStopUntil = now + 250;
+    } else {
+      gx.pendingResetAt = now + 500;
+    }
+  }
+  return true;
+}
+
+function gxCleanStaleOwner() {
+  if (os.release() !== GX_KERNEL) return;
   try {
     var lease = JSON.parse(gxRead(GX_OWNER));
-    if (lease.id !== id) return true;
-    if (lease.stage === "probe" && gxLine() === 4) gxWrite(GX_PATH + "line_aud", "0\n");
-    if (lease.stage === "active") {
-      if (gxValues()[2] === 2) gxControl(34, 0);
-      if (gxValues()[1] === 2) gxControl(28, 0);
-      if (gxValues()[3] === 8) gxControl(30, 0);
-      var v = gxValues();
-      if (v[1] === 2 || v[2] === 2 || v[3] === 8) return false;
+    if (!lease || typeof lease.id !== "string") return;
+    if (lease.pid && lease.pid !== process.pid && typeof procStarttime === "function") {
+      var liveStart = procStarttime(lease.pid);
+      if (liveStart !== null && (!lease.starttime || liveStart === lease.starttime)) {
+        return;
+      }
     }
-    if (gxOwned(id)) fs.unlinkSync(GX_OWNER);
-    return true;
-  } catch (e) {
-    return false;
-  }
+    if (!gxReset(lease.id)) {
+      gx.pendingResetId = lease.id;
+      gx.pendingResetAt = (typeof monoMs === "function") ? (monoMs() + 500) : 0;
+    }
+  } catch (e) {}
 }
 
 // This child only restores the controls owned by its parent. During a
@@ -1622,17 +1715,47 @@ function gxGuard(id) {
   gx.port = JSON.parse(gxRead(GX_OWNER)).port;
   var expiry = monoMs() + 2400;
   var closing = false;
+  var closingDeadman = false;
+  var resetTries = 0;
   var inspect = 0;
   var last = null;
 
-  function close() {
-    closing = true;
-    if (gxReset(id)) process.exit(0);
+  function rollbackAvr() {
+    if (typeof unloadAvrModule === "function" && typeof avrModuleLoaded === "function" && avrModuleLoaded()) {
+      try { unloadAvrModule(false); } catch (e) {}
+    }
   }
-  process.on("disconnect", close);
-  process.on("SIGTERM", close);
+  function attemptReset(onBeforeUnlink) {
+    if (gxReset !== gxResetDefault) {
+      var stMock = gxOwnerCheck(id);
+      if (stMock === "not_owned") return "not_owned";
+      if (stMock === "error") return "failed";
+      if (!gxReset(id)) return "failed";
+      if (typeof onBeforeUnlink === "function") {
+        try { onBeforeUnlink(); } catch (eCb) {}
+      }
+      return "owned_reset";
+    }
+    return gxResetState(id, onBeforeUnlink);
+  }
+  function close(deadman) {
+    closing = true;
+    if (deadman) closingDeadman = true;
+    var state = attemptReset(closingDeadman ? rollbackAvr : null);
+    if (state !== "failed") {
+      process.exit(0);
+      return;
+    }
+    resetTries++;
+    if (resetTries >= 5) {
+      process.exit(1);
+    }
+  }
+  process.on("disconnect", function () { close(true); });
+  process.on("SIGTERM", function () { close(true); });
   process.on("message", function (msg) {
-    if (msg === "end" || monoMs() > expiry) return close();
+    if (msg === "end") return close(false);
+    if (monoMs() > expiry) return close(true);
     if (msg === id && !closing) {
       expiry = monoMs() + 2400;
       inspect = 0;
@@ -1644,39 +1767,49 @@ function gxGuard(id) {
     }
   });
   setInterval(function () {
-    if (closing || monoMs() > expiry || !gxOwned(id)) return close();
+    if (closing) return close(closingDeadman);
+    if (monoMs() > expiry || !gxOwned(id)) return close(true);
     if (inspect && monoMs() >= inspect) {
       try {
+        if (!readDriverEarcOn() || !avrModuleLoaded()) {
+          return close(true);
+        }
         var v = gxLiveCounter();
         if (
           !v ||
           v === last ||
           !gxRoute() ||
-          !readDriverEarcOn() ||
-          !gxControlsMatch(2, 2, 8) ||
-          !avrModuleLoaded()
+          !gxControlsMatch(2, 2, 8)
         ) {
-          return close();
+          return close(true);
         }
         last = v;
         inspect = monoMs() + 550;
       } catch (e) {
-        close();
+        close(true);
       }
     }
   }, 150);
   process.send("ready");
 }
 
-// Temporary GX trial, fixed-size log in private volatile storage.
+// Opt-in GX transition trace in private volatile storage (no fsync on hot path).
 var gxHistory = [];
 function gxTrace(event) {
-  if (typeof process === "undefined" || process.argv[1] !== "/var/lib/earc-192k/stablegx-earc_192k.js") return;
+  if (typeof process === "undefined") return;
+  var envOn = !!(process.env && process.env.EARC_GX_TRACE === "1");
+  var legacyTrial = process.argv && process.argv[1] === "/var/lib/earc-192k/stablegx-earc_192k.js";
+  if (!envOn && !legacyTrial) return;
   try {
     gxHistory.push(monoMs() + " " + event);
     if (gxHistory.length > 100) gxHistory.shift();
-    atomicWriteBytes(path.join(RUN_PRIMARY, "gx-transition.log"),
-      bufFrom(gxHistory.join("\n") + "\n", "ascii"), 384);
+    var out = bufFrom(gxHistory.join("\n") + "\n", "ascii");
+    var logPath = path.join(RUN_PRIMARY, "gx-transition.log");
+    if (envOn && typeof fs.writeFileSync === "function") {
+      fs.writeFileSync(logPath, out, { mode: 384 });
+    } else {
+      atomicWriteBytes(logPath, out, 384);
+    }
   } catch (e) {}
 }
 
@@ -1684,16 +1817,37 @@ function gxStop(ms) {
   gxPendingUntil = 0;
   if (gx.guard || ms) gxTrace("stop " + gx.phase + " " + ms);
   var lease = gx.guard;
+  var wasActive = (gx.phase === "active");
+  var now = monoMs();
   gx.phase = "idle";
-  gx.next = monoMs() + ms;
+  gx.next = now + ms;
   gx.guard = null;
   gx.port = null;
+  gx.routeAt = 0;
+  gx.routeConfirmedAt = 0;
+  gx.routeFail = 0;
   if (!lease) return;
-  gxReset(lease.id);
+  var readyCb = (typeof lease.onReady === "function") ? lease.onReady : null;
+  lease.onReady = null;
   if (lease.child && lease.child.connected) {
     try {
       lease.child.send("end");
     } catch (e) {}
+  }
+  var resetOk = gxReset(lease.id);
+  if (!resetOk) {
+    gx.pendingResetId = lease.id;
+    gx.pendingResetAt = now + 500;
+  }
+  if (wasActive || !resetOk) {
+    gx.justStopped = true;
+    gx.postStopUntil = now + 250;
+  } else {
+    gx.justStopped = false;
+    gx.postStopUntil = 0;
+  }
+  if (readyCb && typeof setTimeout === "function") {
+    setTimeout(readyCb, 0);
   }
 }
 
@@ -1709,20 +1863,22 @@ function gxVerified(dir) {
 // On the GX getARCState times out after 2.5 s, longer than the probe
 // heartbeat. Across a video resync its three results are redundant
 // only if the live controller identifies the known port, the driver confirms
-// eARC, and all ports advertise their own compressed audio descriptors.
+// eARC, and non-ARC ports advertise unlocked 192 kHz + bitstream descriptors.
 function gxRedundantArcState(cfg, info) {
   try {
     if (os.release() !== GX_KERNEL || !cfg.enabled || !cfg.avrFixEnabled ||
         !info || info.returnValue !== true || info.eARC !== true ||
         Number(info.arcHDMIPort) !== 2 || Number(cfg.cachedArcPort) !== 2 ||
         readDriverEarcOn() !== true) return false;
+    var arcLabel = Number(info.arcHDMIPort);
     var ports = discoverPorts();
     if (ports.length !== 4) return false;
     var seen = {};
     return ports.every(function (p) {
       var meta = inspectEdidCta(parseEdidText(fs.readFileSync(p[1])));
-      if (!meta || !meta.hasBitstreamSads || !meta.unlocked192k ||
+      if (!meta || !meta.hasBitstreamSads ||
           !/^[1-4]$/.test(String(meta.physPort)) || seen[meta.physPort]) return false;
+      if (Number(meta.physPort) !== arcLabel && !meta.unlocked192k) return false;
       seen[meta.physPort] = true;
       return true;
     });
@@ -1748,8 +1904,11 @@ function gxMap(label, arc, rows) {
 }
 
 function gxPorts() {
-  return discoverPorts().map(function (p) {
-    var info = inspectEdidCta(parseEdidText(fs.readFileSync(p[1])));
+  var detailed = (typeof discoverPortsDetailed === "function") ? discoverPortsDetailed() : null;
+  var ports = detailed ? detailed.ports : discoverPorts();
+  var metas = (detailed && detailed.metaByIndex) ? detailed.metaByIndex : null;
+  return ports.map(function (p) {
+    var info = (metas && metas[p[0]]) ? metas[p[0]] : inspectEdidCta(parseEdidText(fs.readFileSync(p[1])));
     return {
       label: info.physPort,
       index: p[0],
@@ -1759,8 +1918,17 @@ function gxPorts() {
   });
 }
 
-function gxRoute() {
+function gxRoute(allowTransient) {
   var result = lunaCall("luna://com.webos.settingsservice/getSystemSettings", { category: "sound" }, 700);
+  if (!result || typeof result !== "object" || Object.keys(result).length === 0) {
+    if (allowTransient && gx.port) {
+      gx.routeFail = (gx.routeFail || 0) + 1;
+      return gx.routeFail < 2;
+    }
+    gx.routeFail = 0;
+    return false;
+  }
+  gx.routeFail = 0;
   if (!result.returnValue || !result.settings || !result.dimension) return false;
   var s = result.settings;
   var m = /^hdmi([1-4])$/.exec(result.dimension.input);
@@ -1777,6 +1945,10 @@ function gxRoute() {
   if (!selected || (gx.port && (gx.port.index !== selected.index || gx.port.label !== selected.label)))
     return false;
   gx.port = selected;
+  var routeNow = (typeof monoMs === "function") ? monoMs() : 0;
+  gx.routeAt = routeNow;
+  gx.routeConfirmedAt = routeNow;
+  gx.routeEvGen = gxEvGen;
   return true;
 }
 
@@ -1837,20 +2009,137 @@ function gxMatch(log, since, idx) {
   );
 }
 
+var gxWaitSab = null;
+function gxSleepMs(ms) {
+  var t0 = (typeof monoMs === "function") ? monoMs() : 0;
+  if (typeof SharedArrayBuffer === "function" && typeof Atomics === "object" &&
+      typeof Atomics.wait === "function") {
+    try {
+      if (!gxWaitSab) gxWaitSab = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(gxWaitSab, 0, 0, ms);
+      if (typeof monoMs !== "function") return;
+      var rem = ms - (monoMs() - t0);
+      if (rem <= 5) return;
+      ms = rem;
+    } catch (e) {}
+  }
+  try {
+    cp.execFileSync("/bin/usleep", [String(Math.round(ms * 1000))], { timeout: Math.max(400, ms + 250) });
+    return;
+  } catch (e2) {}
+  if (typeof sleepMsSync === "function") sleepMsSync(ms);
+}
+
+function gxMaxLogTs(log) {
+  var lines = String(log || "").split("\n");
+  var maxTs = -1;
+  var scanned = 0;
+  for (var i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i]) continue;
+    var m = /^\[\s*([0-9.]+)\]/.exec(lines[i]);
+    if (m) {
+      var v = Number(m[1]);
+      if (!isNaN(v) && v > maxTs) maxTs = v;
+      scanned++;
+      if (scanned >= 64) break;
+    }
+  }
+  return maxTs;
+}
+
+function gxOpenKmsgNonBlock() {
+  var c = (typeof _FS_CONST === "object" && _FS_CONST && typeof _FS_CONST.O_NONBLOCK === "number")
+    ? _FS_CONST
+    : (typeof require === "function" ? require("constants") : null);
+  if (!c || typeof c.O_NONBLOCK !== "number" || typeof fs.openSync !== "function") return null;
+  return fs.openSync("/dev/kmsg", (c.O_RDONLY || 0) | c.O_NONBLOCK);
+}
+
+function gxReadKmsgProbe(fd, buf, collect, maxRecs) {
+  var maxTs = -1;
+  var out = collect ? [] : null;
+  var hitEagain = false;
+  for (var i = 0; i < maxRecs; i++) {
+    var n;
+    try {
+      n = fs.readSync(fd, buf, 0, buf.length, null);
+    } catch (e) {
+      if (e && e.code === "EAGAIN") { hitEagain = true; break; }
+      return null;
+    }
+    if (!n) return null;
+    var raw = buf.toString("utf8", 0, n);
+    var semi = raw.indexOf(";");
+    if (semi <= 0) continue;
+    var hdr = raw.slice(0, semi).split(",");
+    if (hdr.length < 3) continue;
+    var tsUs = Number(hdr[2]);
+    if (isNaN(tsUs) || tsUs < 0) continue;
+    var tsSec = tsUs / 1000000;
+    if (tsSec > maxTs) maxTs = tsSec;
+    if (collect) {
+      out.push("[" + tsSec.toFixed(6) + "] " + raw.slice(semi + 1).replace(/\r?\n$/, ""));
+    }
+  }
+  if (!hitEagain) return null;
+  return { maxTs: maxTs, lines: out };
+}
+
 function gxProbe() {
   if (gxLine() !== 0) return false;
-  var start = readProcUptimeSec() + 0.01;
+  var kfd = null;
+  var kbuf = null;
+  var start = -1;
+  var useKmsg = false;
+  var lineSet = false;
   try {
+    try {
+      kfd = gxOpenKmsgNonBlock();
+      if (kfd !== null) {
+        kbuf = (typeof bufAlloc === "function") ? bufAlloc(8192) : (Buffer.alloc ? Buffer.alloc(8192) : new Buffer(8192));
+        var pre = gxReadKmsgProbe(kfd, kbuf, false, 16384);
+        if (pre !== null) {
+          useKmsg = true;
+          start = pre.maxTs >= 0 ? pre.maxTs : -1;
+        }
+      }
+    } catch (ek) {
+      useKmsg = false;
+    }
+    if (!useKmsg) {
+      if (kfd !== null) { try { fs.closeSync(kfd); } catch (ec) {} kfd = null; }
+      try {
+        var preLog = cp.execFileSync("/bin/dmesg", [], { encoding: "utf8", maxBuffer: 4194304, timeout: 600 });
+        start = gxMaxLogTs(preLog);
+      } catch (ed) {
+        start = (typeof readProcUptimeSec === "function") ? (readProcUptimeSec() + 0.01) : -1;
+      }
+    }
+    lineSet = true;
     gxWrite(GX_PATH + "line_aud", "4\n");
-    cp.execFileSync("/bin/usleep", ["135000"], { timeout: 400 });
-  } finally {
+    gxSleepMs(135);
     if (gxLine() === 4) gxWrite(GX_PATH + "line_aud", "0\n");
+    lineSet = false;
+    if (gxLine() !== 0) return false;
+    var log = "";
+    if (useKmsg) {
+      var post = gxReadKmsgProbe(kfd, kbuf, true, 1024);
+      if (!post) return false;
+      log = post.lines.join("\n");
+    } else {
+      log = cp.execFileSync("/bin/dmesg", [], { encoding: "utf8", maxBuffer: 4194304, timeout: 600 });
+    }
+    if (gxMatch(log, start, gx.port.index)) return true;
+    if (gx.port.label === 4 && gx.port.index === 0 && gxEmptyProbe(log, start, 0)) return "empty";
+    return false;
+  } finally {
+    if (lineSet) {
+      try { if (gxLine() === 4) gxWrite(GX_PATH + "line_aud", "0\n"); } catch (el) {}
+    }
+    if (kfd !== null) {
+      try { fs.closeSync(kfd); } catch (ec2) {}
+    }
   }
-  if (gxLine() !== 0) return false;
-  var log = cp.execFileSync("/bin/dmesg", [], { encoding: "utf8", maxBuffer: 4194304, timeout: 600 });
-  if (gxMatch(log, start, gx.port.index)) return true;
-  if (gx.port.label === 4 && gx.port.index === 0 && gxEmptyProbe(log, start, 0)) return "empty";
-  return false;
 }
 
 // Start one inert, single-use guard while HDMI 4 DTS is healthy. A seek
@@ -1925,6 +2214,11 @@ function gxWatchMemory(now) {
 
 // These Linux counters are continuity hints only. The DSP irq_status
 // files reset on read. Never use either to establish channel count.
+// Use the extra 1.0.9 hardware flags only for continuity, never acquisition.
+function gxHardwareEight() {
+  return typeof readAvrSysfsParam === "function" &&
+    readAvrSysfsParam("hw_ch") === "8" && readAvrSysfsParam("hw_arc_es") === "1";
+}
 function gxPulse() {
   try {
     function unit(name) {
@@ -1943,15 +2237,20 @@ function gxPulse() {
     var arc = gxRead("/proc/lgtv-driver/audio/sndout").split("[ARC]")[1];
     if (!arc) return null;
     arc = arc.split("[")[0];
-    if (!/^Open=1$/m.test(arc) || !/^Connect=1$/m.test(arc) || !/^ArcMode=BYPASS$/m.test(arc)) return null;
-    return { id: unit("dsp0/HDMI_IN_0") + "/" + unit("dsp1/ARC"), a: total("aud0"), b: total("aud1") };
+    if (!/^Open=1$/m.test(arc) || !/^Connect=1$/m.test(arc)) return null;
+    var modes = arc.match(/^ArcMode=.*$/gm);
+    if (!modes || modes.length !== 1) return null;
+    var mode = modes[0];
+    if (mode !== "ArcMode=BYPASS" &&
+        !(mode === "ArcMode=BYPASS_EAC3" && gxHardwareEight() && gxLocked() && readDriverEarcOn())) return null;
+    return { mode: mode, id: unit("dsp0/HDMI_IN_0") + "/" + unit("dsp1/ARC"), a: total("aud0"), b: total("aud1") };
   } catch (ignored) { return null; }
 }
 function gxContinuous(a, b) {
   // aud1 also counts diagnostic replies. A quiet ARC can legitimately
   // have no such replies. Invalidate on reset, loss of bypass, DSP swap
   // or missing audio input interrupts. None of this proves ES delivery.
-  return !!(a && b && a.id === b.id && b.a > a.a && b.b >= a.b);
+  return !!(a && b && a.mode === b.mode && a.id === b.id && b.a > a.a && b.b >= a.b);
 }
 var gxMenuRaw = "", gxPcmProof = null;
 var gxMenuSince = null;
@@ -2017,12 +2316,14 @@ function gxSpawnSpare(now) {
 
 function gxClaim() {
   var id = crypto.randomBytes(16).toString("hex");
+  var pid = (typeof process !== "undefined" && process.pid) ? process.pid : 0;
+  var st = (pid && typeof procStarttime === "function") ? procStarttime(pid) : null;
   writeNewFileExclusiveSync(
     GX_OWNER,
-    bufFrom(JSON.stringify({ id: id, port: gx.port, stage: "probe" }), "ascii"),
+    bufFrom(JSON.stringify({ id: id, pid: pid, starttime: st, port: gx.port, stage: "probe" }), "ascii"),
     384
   );
-  var lease = { id: id, start: monoMs(), ready: false };
+  var lease = { id: id, start: monoMs(), ready: false, evGen: gxEvGen, onReady: null };
   gx.guard = lease;
   gx.phase = "probe";
   var spare = gxSpare;
@@ -2037,7 +2338,15 @@ function gxClaim() {
     lease.child = cp.fork(__filename, ["--gx-lease", id], { silent: true });
   }
   lease.child.on("message", function (m) {
-    if (m === "ready") { lease.ready = true; gxTrace("ready"); }
+    if (m === "ready") {
+      lease.ready = true;
+      gxTrace("ready");
+      if (typeof lease.onReady === "function") {
+        var cb = lease.onReady;
+        lease.onReady = null;
+        cb();
+      }
+    }
   });
   function failed() {
     if (gx.guard === lease) gxStop(5000);
@@ -2064,26 +2373,64 @@ function gxInput() {
 
 // The output helper can report Master Audio even when the input opened
 // with only two channels. Wait for the decoder to settle before loading it.
-// GX HDMI 4 only. Kernel log events invalidate an observation, never
-// authorize format changes. No log text is retained or exported.
-var gxEventsFd = null, gxEventsBuf = null;
+// Kernel log events invalidate an observation, never authorize format
+// changes. No log text is retained or exported.
+var gxEventsFd = null, gxEventsBuf = null, gxEvGen = 0;
+
+function gxInitEvents() {
+  if (os.release() !== GX_KERNEL || gxEventsFd !== null) return;
+  try {
+    var fd = gxOpenKmsgNonBlock();
+    if (fd === null) return;
+    gxEventsFd = fd;
+    gxEventsBuf = Buffer.alloc ? Buffer.alloc(8192) : new Buffer(8192);
+    var deadline = (typeof monoMs === "function") ? (monoMs() + 150) : 0;
+    var seen = 0;
+    while (true) {
+      try {
+        var n = fs.readSync(gxEventsFd, gxEventsBuf, 0, gxEventsBuf.length, null);
+        if (!n) break;
+        seen++;
+        if (deadline && (seen & 63) === 0 && monoMs() >= deadline) break;
+      } catch (e) {
+        if (e && e.code === "EAGAIN") break;
+        if (e && e.code === "EPIPE") {
+          if (deadline && monoMs() >= deadline) break;
+          continue;
+        }
+        try { fs.closeSync(gxEventsFd); } catch (e2) {}
+        gxEventsFd = null;
+        break;
+      }
+    }
+  } catch (e3) {}
+}
+
 function gxNoChange() {
   try {
     if (gxEventsFd === null) {
-      var c = require("constants");
-      gxEventsFd = fs.openSync("/dev/kmsg", c.O_RDONLY | c.O_NONBLOCK);
+      var fd = gxOpenKmsgNonBlock();
+      if (fd === null) { gxEvGen++; return false; }
+      gxEventsFd = fd;
       gxEventsBuf = Buffer.alloc ? Buffer.alloc(8192) : new Buffer(8192);
     }
+    var idx = (gx.port && typeof gx.port.index === "number") ? gx.port.index : 0;
+    var re = new RegExp("HDMI\\[" + idx + "\\] Audio (type change|Fs change|High Bit Rate Audio stop)|hdmi audio type changed, hdmi port " + idx + "|input 0x1 port 1 mute |MIXED_IP_AUDIO_SetEarcOutputFormat");
     var quiet = true;
-    for (var i = 0; i < 512; i++) {
+    var deadline = (typeof monoMs === "function") ? (monoMs() + 10) : 0;
+    for (var i = 0; i < 2048; i++) {
       var n = fs.readSync(gxEventsFd, gxEventsBuf, 0, gxEventsBuf.length, null);
-      if (!n) return false;
-      if (/HDMI\[0\] Audio (type change|Fs change|High Bit Rate Audio stop)|hdmi audio type changed, hdmi port 0|input 0x1 port 1 mute |MIXED_IP_AUDIO_SetEarcOutputFormat/.test(gxEventsBuf.toString("utf8", 0, n)))
+      if (!n) { gxEvGen++; return false; }
+      if (re.test(gxEventsBuf.toString("utf8", 0, n))) {
         quiet = false;
+        gxEvGen++;
+      }
+      if (deadline && (i & 63) === 63 && monoMs() >= deadline) return false;
     }
     return false;
   } catch (e) {
     if (e.code === "EAGAIN") return quiet === true;
+    gxEvGen++;
     if (gxEventsFd !== null && e.code !== "EPIPE") {
       try { fs.closeSync(gxEventsFd); } catch (ignored) {}
       gxEventsFd = null;
@@ -2091,10 +2438,24 @@ function gxNoChange() {
     return false;
   }
 }
-function gxLocked() {
-  return typeof readAvrSysfsParam === "function" && avrModuleLoaded() && readAvrSysfsParam("hw_nonpcm") === "1" &&
-    readAvrSysfsParam("hw_rate") === "192000" && readAvrSysfsParam("channels") === "8";
+
+function gxHwHealthy(expectedCh) {
+  if (typeof readAvrSysfsParam !== "function" || !avrModuleLoaded()) return false;
+  var chStr = String(expectedCh || 8);
+  if (readAvrSysfsParam("hw_nonpcm") !== "1" ||
+      readAvrSysfsParam("hw_rate") !== "192000" ||
+      readAvrSysfsParam("channels") !== chStr) return false;
+  var hwCh = readAvrSysfsParam("hw_ch");
+  if (hwCh !== undefined && hwCh !== chStr) return false;
+  var hwArcEs = readAvrSysfsParam("hw_arc_es");
+  if (hwArcEs !== undefined && hwArcEs !== "1") return false;
+  return true;
 }
+
+function gxLocked() {
+  return gxHwHealthy(8);
+}
+
 // No devctrl dump for a periodic ES sample alone. The GX retains
 // about 32 KiB per dump. Ownership, route, counter, eight channels
 // and module health remain independent. A quiet poll cannot apply
@@ -2104,7 +2465,10 @@ function gxQuietControls(lease, raw, now) {
       !lease.last || now - lease.since < 2500 ||
       !/^Codec=PCM$/m.test(raw) || !/^AudioData=1$/m.test(raw) ||
       !gxLocked()) return false;
-  if (!gxNoChange()) {
+  var noEvt = gxNoChange();
+  var stickyEdge = (lease.evGen !== undefined && lease.evGen !== gxEvGen);
+  lease.evGen = gxEvGen;
+  if (!noEvt || stickyEdge) {
     if (!lease.checkUntil || now >= lease.checkUntil) gxTrace("verify edge");
     lease.checkUntil = now + 1400;
     return false;
@@ -2157,10 +2521,12 @@ function gxCandidate(raw) {
 // Only the watcher in STATE_DIR may start a probe. Retry after a seek,
 // but do not carry a previous stream's overrides into the next one.
 function gxTick(cfg, dir, ready) {
+  gx.justStopped = false;
   try {
     if (os.release() !== GX_KERNEL) return;
     var now = monoMs();
     gxWatchMemory(now);
+    if (gxRetryPendingReset(now)) return;
     var lease = gx.guard;
     if (gxSpare && (!ready || !cfg.avrFixEnabled ||
         (!gxSpare.ready && now - gxSpare.start > 5500) ||
@@ -2181,7 +2547,7 @@ function gxTick(cfg, dir, ready) {
     if (!lease && !gap) return;
     if (!gxVerified(dir) || !readDriverEarcOn()) return gxStop(3000);
     if (!lease) {
-      if (!gxControlsMatch(0, 0, 0) || gxLine() !== 0 || !gxRoute()) return gxStop(3000);
+      if (!gxControlsMatch(0, 0, 0) || gxLine() !== 0 || !gxRoute(false)) return gxStop(3000);
       return gxClaim();
     }
     if (!gxOwned(lease.id) || !lease.child.connected) return gxStop(2000);
@@ -2204,7 +2570,9 @@ function gxTick(cfg, dir, ready) {
       var retry = probe === "empty" && gx.port && gx.port.label === 4 &&
         (lease.retries || 0) < 8 && monoMs() < lease.probeDeadline;
       if (!retry && probe !== true) return gxStop(5500);
-      if (!gxRoute()) { gxTrace("route"); return gxStop(5500); }
+      var routeFresh = retry && gx.routeAt > 0 && monoMs() >= gx.routeAt &&
+        (monoMs() - gx.routeAt) < 500 && gx.routeEvGen === gxEvGen && gxNoChange();
+      if (!routeFresh && !gxRoute(false)) { gxTrace("route"); return gxStop(5500); }
       if (!gxControlsMatch(0, 0, 0) || !gxOwned(lease.id)) {
         gxTrace("ownership");
         return gxStop(5500);
@@ -2219,29 +2587,45 @@ function gxTick(cfg, dir, ready) {
         lease.retryAt = monoMs() + (lease.retries > 3 ? 280 : 150);
         return;
       }
-      atomicWriteBytes(
-        GX_OWNER,
-        bufFrom(JSON.stringify({ id: lease.id, port: gx.port, stage: "active" }), "ascii"),
-        384
-      );
-      gxControl(30, 8);
-      if (!gxControlsMatch(0, 0, 8)) return gxStop(5000);
-      gxControl(28, 2);
-      if (!gxControlsMatch(2, 0, 8)) return gxStop(5000);
-      gxControl(34, 2);
-      if (!gxControlsMatch(2, 2, 8)) return gxStop(5000);
+      var activePid = (typeof process !== "undefined" && process.pid) ? process.pid : 0;
+      var activeStart = (activePid && typeof procStarttime === "function") ? procStarttime(activePid) : null;
+      var activated = gxWithResetLock(function () {
+        if (gxOwnerCheck(lease.id) !== "owned") return "failed";
+        atomicWriteBytes(
+          GX_OWNER,
+          bufFrom(JSON.stringify({ id: lease.id, pid: activePid, starttime: activeStart, port: gx.port, stage: "active" }), "ascii"),
+          384
+        );
+        gxControl(30, 8);
+        gxControl(28, 2);
+        gxControl(34, 2);
+        return gxControlsMatch(2, 2, 8) ? "ok" : "failed";
+      });
+      if (activated !== "ok") {
+        gx.phase = "active";
+        return gxStop(5000);
+      }
       gx.phase = "active";
       lease.since = monoMs();
       lease.route = lease.since;
+      lease.routeOkAt = lease.since;
       lease.flow = lease.since;
+      lease.evGen = gxEvGen;
       gxTrace("active");
       return;
     }
     var quiet = gxQuietControls(lease, raw, now);
     var pulse = quiet ? gxPulse() : null;
-    var stable = quiet && lease.proven && gxContinuous(lease.pulse, pulse);
-    var observe = stable || (quiet && !lease.pulse && !pulse && now - lease.flow < 730);
-    if (!quiet || (lease.pulse && !stable)) {
+    // On GX both status dumps retain kernel memory. For a proven stream
+    // with live hardware flags, invalidate on events, route or pulse changes.
+    // Legacy modules keep the timer. A fully silent ES freeze with all
+    // continuity hints healthy cannot be identified by the flags alone.
+    var liveEight = quiet && lease.proven && pulse && gxHardwareEight() &&
+      gxContinuous(lease.pulse, pulse);
+    var esDue = !liveEight && (now - lease.flow) >= 10000;
+    var stable = quiet && !esDue && lease.proven && gxContinuous(lease.pulse, pulse);
+    var observe = stable || (quiet && !esDue && !lease.pulse && !pulse && now - lease.flow < 730);
+    if (!quiet || (lease.pulse && !gxContinuous(lease.pulse, pulse))) {
       lease.proven = false;
       lease.pulseAt = 0;
     }
@@ -2252,9 +2636,13 @@ function gxTick(cfg, dir, ready) {
       lease.report = now;
     }
     if (!quiet && !gxControlsMatch(2, 2, 8)) return gxStop(3000);
-    if (now - lease.route > 950) {
-      if (!gxRoute()) return gxStop(0);
+    var routeInterval = (quiet && lease.proven) ? 4000 : 950;
+    if (now - lease.route > routeInterval) {
+      var allowTrans = quiet && lease.proven && (!lease.routeOkAt || (now - lease.routeOkAt) < 10000);
+      var preConfirmed = gx.routeConfirmedAt;
+      if (!gxRoute(allowTrans)) return gxStop(0);
       lease.route = now;
+      if (gx.routeConfirmedAt !== preConfirmed || gx.routeFail === 0) lease.routeOkAt = now;
     }
     if (now - lease.since < 950) return;
     if (!/^Codec=PCM$/m.test(raw) || !/^AudioData=1$/m.test(raw)) return gxStop(300);
@@ -2268,12 +2656,12 @@ function gxTick(cfg, dir, ready) {
     }
     if (observe && !stable && monoMs() - now <= 25 && monoMs() - lease.flow < 730)
       return { owner: lease, port: gx.port, start: now };
-    if (quiet && (lease.pulse || monoMs() - lease.flow > 900) && !gxControlsMatch(2, 2, 8)) return gxStop(3000);
+    if (quiet && !esDue && (lease.pulse || monoMs() - lease.flow > 900) && !gxControlsMatch(2, 2, 8)) return gxStop(3000);
     var readAt = monoMs();
     var count = gxLiveCounter();
     lease.proven = !!(pulse && lease.last && count && Number(count) > Number(lease.last));
     lease.pulse = pulse;
-    lease.pulseAt = 0;
+    lease.pulseAt = (esDue && lease.proven) ? now : 0;
     lease.checkStall = !count || count === lease.last;
     if (quiet && lease.checkStall && !gxControlsMatch(2, 2, 8)) return gxStop(3000);
     if (lease.last && (!count || Number(count) < Number(lease.last))) return gxStop(150);
@@ -2316,10 +2704,10 @@ function gxPcmChannels(aud, dir, state, fresh) {
   gxPcmProof = null;
   if (prev && !fresh && !gx.guard && state && state.channels === 8 && !state.failSig &&
       dir === STATE_DIR && monoMs() >= prev.at && monoMs() - prev.at < 900 &&
-      gxLocked() && readDriverEarcOn() && gxNoChange()) {
+      gxLocked() && readDriverEarcOn() && gxNoChange() && prev.evGen === gxEvGen) {
     var pulse = gxPulse();
     if (gxContinuous(prev.pulse, pulse) && gxPcmCarrier()) {
-      gxPcmProof = { at: monoMs(), pulse: pulse };
+      gxPcmProof = { at: monoMs(), pulse: pulse, evGen: gxEvGen };
       return 8;
     }
   }
@@ -2336,7 +2724,7 @@ function gxPcmChannels(aud, dir, state, fresh) {
   if (!/Module State\s*:\s*2\b/.test(arc) || !/channel\s*:\s*8\b/.test(arc)) return 0;
   if (!gxInputOk(gxInput(), {index: 0})) return 0;
   if (!gx.guard && state && state.channels === 8 && gxLocked() && gxNoChange())
-    gxPcmProof = { at: monoMs(), pulse: gxPulse() };
+    gxPcmProof = { at: monoMs(), pulse: gxPulse(), evGen: gxEvGen };
   return 8;
 }
 
@@ -2346,20 +2734,23 @@ function gxPcmCarrier() {
     /^Codec=PCM$/m.test(raw) && /^AudioData=1$/m.test(raw) && /^N=24576$/m.test(raw);
 }
 
-// HDMI 4: only wake an existing poll early. No writes from this timer.
+// HDMI 4: only wake an existing poll early. No writes and no devctrl dumps from this timer.
 function gxPcmEdge() {
-  if (gx.guard) return false;
+  if (gx.guard || gx.pendingResetId) return false;
+  if (gx.postStopUntil && monoMs() < gx.postStopUntil) return false;
   var raw = gxRead("/proc/lgtv-driver/audio/hdmi");
   if (!/^HDMIConnected=1$/m.test(raw) || !/^SamplingRate=192000$/m.test(raw) ||
       !/^Codec=PCM$/m.test(raw) || !/^AudioData=1$/m.test(raw) ||
       !/^N=24576$/m.test(raw)) return false;
-  return readDriverEarcOn() && gxInputOk(gxInput(), {index: 0}) &&
-    /channel\s*:\s*8\b/.test(gxRead("/proc/aaudio/module/ARC/status")) &&
-    gxControlsMatch(0, 0, 0) && !avrModuleLoaded();
+  if (avrModuleLoaded() || !readDriverEarcOn()) return false;
+  var arc = gxRead("/proc/aaudio/module/ARC/status");
+  return gxInputOk(gxInput(), {index: 0}) &&
+    /Module State\s*:\s*2\b/.test(arc) && /channel\s*:\s*8\b/.test(arc);
 }
 
-function gxWaitForPoll(enabled, next) {
+function gxWaitForPoll(enabled, next, retryAfterMs) {
   if (!enabled || os.release() !== GX_KERNEL) return setTimeout(next, 250);
+  var now = monoMs();
   var lease = gx.guard;
   if (!lease && gxPendingUntil) {
     var deadline = gxPendingUntil;
@@ -2372,38 +2763,128 @@ function gxWaitForPoll(enabled, next) {
     }
     return setTimeout(watchOpening, 5);
   }
-  if (lease && lease.retryAt && lease.retryAt > monoMs()) return setTimeout(next, Math.max(1, lease.retryAt - monoMs()));
+  if (lease && lease.retryAt && lease.retryAt > now) return setTimeout(next, Math.max(1, lease.retryAt - now));
   if (lease && gx.phase === "probe" && gx.port && gx.port.label === 4) {
-    // A prestarted child answers much sooner than the normal 250 ms tick.
-    var until = monoMs() + 250;
-    function waitGuard() {
-      if (gx.guard !== lease || lease.ready || monoMs() >= until) return next();
-      setTimeout(waitGuard, 15);
+    // Wake immediately when guard IPC replies "ready" (bounded fallback 15 ms poll).
+    if (lease.ready) return setTimeout(next, 1);
+    var until = now + 250;
+    var fired = false;
+    var timer = null;
+    function finishReady() {
+      if (fired) return;
+      fired = true;
+      if (lease.onReady === finishReady) lease.onReady = null;
+      if (timer && typeof clearTimeout === "function") clearTimeout(timer);
+      timer = null;
+      next();
     }
-    return setTimeout(waitGuard, 15);
+    lease.onReady = finishReady;
+    function waitGuard() {
+      if (fired) return;
+      if (gx.guard !== lease || lease.ready || monoMs() >= until) return finishReady();
+      timer = setTimeout(waitGuard, 15);
+    }
+    timer = setTimeout(waitGuard, 15);
+    return;
   }
-  // Keep the original settle time on every DTS start and seek. A
-  // premature flag produced plain DTS with no audible output on GX.
-  if (lease) return setTimeout(next, 250);
-  var end = monoMs() + 250;
+  // Preserve the full 1,050 ms settling floor on every DTS start/seek,
+  // waking on the exact settling deadline instead of overshooting by up to 249 ms.
+  if (lease) {
+    if (gx.phase === "active" && lease.since && !avrModuleLoaded()) {
+      var remain = 1050 - (now - lease.since);
+      if (remain > 0) return setTimeout(next, Math.min(250, Math.max(10, remain)));
+      if (retryAfterMs && retryAfterMs > now) return setTimeout(next, Math.min(250, Math.max(10, retryAfterMs - now)));
+    }
+    return setTimeout(next, 250);
+  }
+  var cap = 250;
+  if (gx.pendingResetId && gx.pendingResetAt > now) cap = Math.min(cap, Math.max(10, gx.pendingResetAt - now));
+  if (gx.next > now) cap = Math.min(cap, Math.max(1, gx.next - now));
+  if (retryAfterMs && retryAfterMs > now) cap = Math.min(cap, Math.max(10, retryAfterMs - now));
+  var initPcmBlocked = !!(gx.pendingResetId ||
+    (retryAfterMs && now < retryAfterMs) ||
+    (gx.postStopUntil && now < gx.postStopUntil));
+  if (initPcmBlocked && !(gxSpare && gxSpare.ready)) {
+    return setTimeout(next, cap);
+  }
+  var end = now + cap;
   function sample() {
-    if (end <= monoMs() || gx.guard) return next();
+    var cur = monoMs();
+    if (end <= cur || gx.guard) return next();
     var wake = false;
     try {
-      wake = gxPcmEdge() || (gxSpare && gxSpare.menu &&
-        gxCandidate(gxRead("/proc/lgtv-driver/audio/hdmi")));
+      var pcmBlocked = !!(gx.pendingResetId ||
+        (retryAfterMs && cur < retryAfterMs) ||
+        (gx.postStopUntil && cur < gx.postStopUntil));
+      wake = (!pcmBlocked && gxPcmEdge()) ||
+        (!gx.pendingResetId && gxSpare && gxSpare.ready && cur >= gx.next &&
+          gxCandidate(gxRead("/proc/lgtv-driver/audio/hdmi")));
     } catch (e) {
       return setTimeout(next, Math.max(0, end - monoMs()));
     }
     if (wake) return next();
     setTimeout(sample, Math.max(0, Math.min(20, end - monoMs())));
   }
-  setTimeout(sample, 20);
+  setTimeout(sample, Math.min(20, cap));
 }
 
 function syncAvrFlag(cfg, scriptDir, activeState, earcReady, pass) {
-  if (!activeState) activeState = { channels: 0, failSig: "", retryAfterMs: 0 };
+  if (!activeState) activeState = { channels: 0, failSig: "", failCount: 0, retryAfterMs: 0 };
+  var backoffMs = [150, 300, 600, 1200, 5000];
   var result = false;
+  var nowTick = monoMs();
+  var postStopBlocked = !!(gx.justStopped || gx.pendingResetId ||
+    (!gx.guard && gx.postStopUntil && nowTick < gx.postStopUntil));
+  var wantReady = !postStopBlocked && earcReady;
+
+  // Lock-free steady-state fast path (avoids avr.lock fsyncSync 14,400x/hr and zero devctrl dumps when !loaded).
+  if (cfg && cfg.avrFixEnabled !== undefined) {
+    var fastLoaded = avrModuleLoaded();
+    if (!wantReady || !cfg.avrFixEnabled) {
+      if (!fastLoaded) {
+        activeState.channels = 0;
+        activeState.failSig = "";
+        activeState.failCount = 0;
+        activeState.retryAfterMs = 0;
+        return false;
+      }
+    } else if (!fastLoaded) {
+      var fastAud0 = readActiveHdmiAudio();
+      if (fastAud0.sampleRate !== 192000 || fastAud0.codec !== "PCM") {
+        activeState.failSig = "";
+        activeState.failCount = 0;
+        activeState.retryAfterMs = 0;
+        return false;
+      }
+      if (gx.guard && (gx.phase !== "active" || !gx.guard.since || (nowTick - gx.guard.since) < 1050)) {
+        return false;
+      }
+      if (activeState.retryAfterMs && nowTick < activeState.retryAfterMs && activeState.failSig) {
+        var fastSuffix = "|" + fastAud0.sampleRate + "|" + fastAud0.codec;
+        if (activeState.failSig.slice(-fastSuffix.length) === fastSuffix) {
+          var liveCh0 = gx.guard ? 8 : gxPcmChannels(fastAud0, scriptDir, activeState);
+          var chSuffix = "|" + liveCh0 + fastSuffix;
+          if ((liveCh0 === 2 || liveCh0 === 8) &&
+              activeState.failSig.slice(-chSuffix.length) === chSuffix) {
+            return false;
+          }
+        }
+      }
+    } else if ((activeState.channels === 2 || activeState.channels === 8) && gxHwHealthy(activeState.channels)) {
+      var fastAud1 = readActiveHdmiAudio();
+      if (fastAud1.sampleRate === 192000 && fastAud1.codec === "PCM" &&
+          (!gx.guard || gxReady(pass, activeState))) {
+        var fastCh = gx.guard ? 8 : gxPcmChannels(fastAud1, scriptDir, activeState);
+        if (fastCh === activeState.channels) {
+          activeState.failSig = "";
+          activeState.failCount = 0;
+          activeState.retryAfterMs = 0;
+          return true;
+        }
+      }
+    }
+  }
+
   withAvrLock(function () {
     var liveCfg = loadConfig();
     var ko = avrKoPath(scriptDir);
@@ -2412,11 +2893,12 @@ function syncAvrFlag(cfg, scriptDir, activeState, earcReady, pass) {
       if (!liveCfg.avrFixEnabled) clearAvrLastError();
       activeState.channels = 0;
       activeState.failSig = "";
+      activeState.failCount = 0;
       activeState.retryAfterMs = 0;
       return;
     }
     var aud = readActiveHdmiAudio();
-    if (aud.sampleRate === 192000 && aud.codec === "PCM" && (!gx.guard || gxReady(pass, activeState))) {
+    if (!postStopBlocked && aud.sampleRate === 192000 && aud.codec === "PCM" && (!gx.guard || gxReady(pass, activeState))) {
       var ch = gx.guard ? 8 : gxPcmChannels(aud, scriptDir, activeState);
       if (ch === 2 || ch === 8) {
         var loaded = avrModuleLoaded();
@@ -2428,20 +2910,15 @@ function syncAvrFlag(cfg, scriptDir, activeState, earcReady, pass) {
             unloadAvrModuleUnlocked();
             activeState.channels = 0;
             activeState.failSig = curSig;
+            activeState.failCount = 0;
             activeState.retryAfterMs = monoMs() + 1000;
             return;
           }
         }
-        var needReload = (!loaded || activeState.channels !== ch);
-        if (!needReload && loaded) {
-          var hwNonPcm = readAvrSysfsParam("hw_nonpcm");
-          if (hwNonPcm === "0") {
-            needReload = true;
-          }
-        }
+        var needReload = (!loaded || activeState.channels !== ch || !gxHwHealthy(ch));
         if (needReload) {
           if ((!gx.guard && gxPcmProof && gxPcmChannels(aud, scriptDir, activeState, true) !== ch) ||
-              (pass && gx.guard && !gxReady())) {
+              (pass && gx.guard && loaded && !gxReady())) {
             if (loaded) unloadAvrModuleUnlocked();
             activeState.channels = 0;
             return;
@@ -2450,27 +2927,39 @@ function syncAvrFlag(cfg, scriptDir, activeState, earcReady, pass) {
           if (!loaded && activeState.failSig === curSig && activeState.retryAfterMs && nowMs < activeState.retryAfterMs) {
             return;
           }
+          if (typeof readDriverEarcOn === "function" && readDriverEarcOn() === false) {
+            if (loaded) unloadAvrModuleUnlocked();
+            activeState.channels = 0;
+            return;
+          }
           if (loaded) unloadAvrModuleUnlocked();
           var loadRes = loadAvrModule(ko, ch);
           if (loadRes.ok) {
             activeState.channels = ch;
             activeState.failSig = "";
+            activeState.failCount = 0;
             activeState.retryAfterMs = 0;
             result = true;
           } else {
+            var count = (activeState.failSig === curSig) ? (activeState.failCount || 0) : 0;
+            var delayMs = backoffMs[Math.min(count, backoffMs.length - 1)];
             activeState.channels = 0;
             activeState.failSig = curSig;
-            activeState.retryAfterMs = monoMs() + 5000;
+            activeState.failCount = count + 1;
+            activeState.retryAfterMs = monoMs() + delayMs;
           }
         } else if (loaded) {
           activeState.failSig = "";
+          activeState.failCount = 0;
           activeState.retryAfterMs = 0;
           result = true;
         }
+        return;
       }
-      return;
+      // Fail CLOSED when gxPcmChannels() returns 0 (settling/invalid): fall through to unload.
     }
     activeState.failSig = "";
+    activeState.failCount = 0;
     activeState.retryAfterMs = 0;
     if (avrModuleLoaded()) {
       unloadAvrModuleUnlocked();
@@ -2962,12 +3451,38 @@ function runWatchDaemon(scriptDir) {
   var pin5vLowTicks = {};
   var pendingPortWakeUntil = {};
   var lastPortPulseMs = {};
-  var avrState = { channels: 0, failSig: "", retryAfterMs: 0 };
+  var avrState = { channels: 0, failSig: "", failCount: 0, retryAfterMs: 0 };
   if (avrModuleLoaded()) {
     var initCh = parseInt(readAvrSysfsParam("channels") || "0", 10);
     if (initCh === 2 || initCh === 8) {
       avrState.channels = initCh;
     }
+  }
+  if (os.release() === GX_KERNEL) {
+    try { gxInitEvents(); } catch (eInitEv) {}
+    try { gxCleanStaleOwner(); } catch (eCleanOwn) {}
+    try { gxVerified(scriptDir); } catch (eVer) {}
+  }
+
+  var cfgCache = null;
+  var cfgCacheAt = 0;
+  var cfgCacheKey = "";
+  var cfgPath = path.join(STATE_DIR, "config.json");
+  function loadConfigFast(nowMs) {
+    var key = "";
+    try {
+      var st = fs.lstatSync(cfgPath);
+      if (st.isFile() && !st.isSymbolicLink() && st.uid === 0) {
+        key = st.ino + ":" + st.size + ":" + st.mtime.getTime();
+      }
+    } catch (eCfg) {}
+    if (cfgCache && key && key === cfgCacheKey && (nowMs - cfgCacheAt) < 5000) {
+      return cfgCache;
+    }
+    cfgCache = loadConfig();
+    cfgCacheAt = nowMs;
+    cfgCacheKey = key;
+    return cfgCache;
   }
 
   function avrPollLoop(remaining, done) {
@@ -2975,9 +3490,10 @@ function runWatchDaemon(scriptDir) {
       done();
       return;
     }
+    var cfgTick = null;
     try {
-      var cfgTick = loadConfig();
       var tickTime = monoMs();
+      cfgTick = loadConfigFast(tickTime);
       if (avrState.lastTick && tickTime - avrState.lastTick > 750 && os.release() === GX_KERNEL)
         gxTrace("poll gap " + (tickTime - avrState.lastTick));
       avrState.lastTick = tickTime;
@@ -2993,13 +3509,16 @@ function runWatchDaemon(scriptDir) {
       syncAvrFlag(cfgTick, scriptDir, avrState, lastEarcReady, pass);
     } catch (e) {}
     var watchEdge = lastEarcReady && cfgTick && cfgTick.avrFixEnabled &&
-      avrState.channels === 0 && !avrState.failSig && scriptDir === STATE_DIR;
-    gxWaitForPoll(watchEdge, function () { avrPollLoop(remaining - 1, done); });
+      avrState.channels === 0 && scriptDir === STATE_DIR;
+    gxWaitForPoll(watchEdge, function () { avrPollLoop(remaining - 1, done); }, avrState.retryAfterMs);
   }
 
   function tick() {
     var nextDelay = 3000;
     try {
+      if (os.release() === GX_KERNEL) {
+        try { gxRetryPendingReset(monoMs()); } catch (ePr) {}
+      }
       var cfg = loadConfig();
       var origin = cfg.appOrigin || "";
       if (origin && !existsSyncSafe(origin)) {

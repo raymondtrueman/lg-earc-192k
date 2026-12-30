@@ -1,0 +1,5 @@
+*.ko binary
+*.ipk binary
+*.patch -text
+*.js text eol=lf
+*.sh text eol=lf

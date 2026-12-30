@@ -8,6 +8,21 @@ This matters for players that tunnel the compressed bitstream (TrueHD Atmos, DD+
 
 It needs root, it runs as root, and it writes to an LG driver interface that isn't a public API. No warranty. If that makes you nervous, read "How it works" and "What it won't do" first.
 
+## Fork baseline · 1.0.9 GX01
+
+This fork combines Leon's 1.0.9 DTS lock changes with eight-channel recovery, event-driven monitoring, a memory watchdog and guarded kernel cleanup. The GX reference is HDMI 4 through HDMI 2 eARC to a Denon X3700H. Zappy build 866 with Direct Receiver Audio held the expected sampled input during repeated DTS:X, DTS-HD MA and TrueHD Atmos seeks. Receiver polling cannot measure audible latency.
+
+The GX payload verified on the TV used the existing 1.0.8 app shell. The rebuilt 1.0.9 package below contains that watcher and GX module. The full IPK was checked offline. Other bundled targets passed ABI checks only in this build.
+
+| GX file | SHA-256 |
+| --- | --- |
+| earc_192k.js | a7df3e91d89b0f63a2b452c5c93209dd4331e4c37197bf5a4235be2b8fab8cc4 |
+| 4.4.84-219.jcl4tvmr.6 | 047fb9f224650b98cb634dc2995e37ed04d06c59c17ecfa60e421d2f4e24441f |
+
+**C3/G3 owners** should check the [separate firmware profiles](profiles/README.md) first. The default IPK uses O24 for 6.12.44-352. O22N uses different driver locations on the same kernel release. Never select a module by release alone.
+
+Run `node tests/gx-dts.js`, `node tests/gx-standby-ipc.js` and `python tests/gx-cleanup.py` (Clang required). The cleanup test simulates driver ownership changes and omits the ARM memory barrier on the host.
+
 ## Formats
 
 | Format | Stock LG to Sonos over eARC | With the app |
@@ -35,10 +50,10 @@ What you actually hear still depends on the player app sending that format and t
 
 ### From the .ipk
 
-Grab `io.earc192k.unlock_1.0.8_all.ipk` from [Releases](../../releases) or from [`dist/`](dist/) and install it with [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop), Homebrew Channel, or
+Grab `io.earc192k.unlock_1.0.9_all.ipk` from [`dist/`](dist/) and install it with [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop), Homebrew Channel, or
 
 ```sh
-ares-install io.earc192k.unlock_1.0.8_all.ipk
+ares-install io.earc192k.unlock_1.0.9_all.ipk
 ```
 
 Then open "eARC 192 kHz Unlock" from the app list. First launch copies the payload to `/var/lib/earc-192k`, adds a boot hook and turns the unlock on. On TVs with Python it then pulses hot-plug detect (HPD) on the connected inputs, which makes the source re-read the EDID as if the cable had been replugged. If the source was asleep, wake it and start playback. On older sets without Python (webOS 5 and 6: CX, C1) the app tells you to unplug the source's HDMI cable for 3 seconds once. Same if it still sends PCM: press "Reconnect Apple TV HDMI" or replug.
@@ -116,7 +131,7 @@ After install the same flags work on `/var/lib/earc-192k/earc_192k.js` directly 
 `--status` prints something like this:
 
 ```
-LG eARC 192 kHz Unlocker v1.0.8
+LG eARC 192 kHz Unlocker v1.0.9
   Enabled: True | Watcher: True | Boot Hook: True | AVR Fix: False
   eARC Port: HDMI 2 (eARC) | LG Settings OK: True
   HDMI 1: 8ch 192 kHz UNLOCKED (format=bitstream) [3840x2160@60Hz DV]

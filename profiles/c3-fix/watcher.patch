@@ -1,0 +1,56 @@
+--- a/earc_192k.js
++++ b/earc_192k.js
+@@ -1702,0 +1703,44 @@
++// C3 O22N: HDMI can report 192 kHz before the DSP and eARC TX finish switching.
++// Only admit a new load after the same live channel layout survives a poll.
++function c3OutputChannels(ch) {
++  try {
++    var hdmi = fs.readFileSync("/proc/lgtv-driver/audio/hdmi", "utf8");
++    if (!/^HDMIConnected=1$/m.test(hdmi) || !/^AudioData=1$/m.test(hdmi) ||
++        !/^Codec=PCM$/m.test(hdmi) || !/^SamplingRate=192000$/m.test(hdmi)) return 0;
++    var out = fs.readFileSync("/proc/lgtv-driver/audio/sndout", "utf8");
++    var arc = (out.split("[ARC]")[1] || "").split("\n[")[0];
++    var earc = (out.split("[EARC]")[1] || "").split("\n[")[0];
++    if (!/^Open=1\s*$/m.test(arc) || !/^Connect=1\s*$/m.test(arc) ||
++        !/^OutputCodec=Pass-Through\s*$/im.test(arc) ||
++        !/^EArcOnOff=On\s*$/im.test(earc) || parseSndoutEarcChannels(out) !== ch) return 0;
++    var found = 0;
++    for (var i = 0; i < 2; i++) {
++      var base = "/proc/aaudio/processors/dsp0/hdmi" + i;
++      if (!fs.existsSync(base)) continue;
++      var entries = fs.readdirSync(base);
++      for (var j = 0; j < entries.length; j++) {
++        if (!/^[0-9a-f]+$/i.test(entries[j])) continue;
++        var prop = fs.readFileSync(path.join(base, entries[j], "prop"), "utf8");
++        if (!/^start=\(int\)1$/m.test(prop)) continue;
++        var count = /^channel-num=\(int\)(2|8)$/m.exec(prop);
++        if (found || !count || Number(count[1]) !== ch ||
++            !/^sampling-freq=\(int\)192000$/m.test(prop)) return 0;
++        found = ch;
++      }
++    }
++    return found;
++  } catch (e) { return 0; }
++}
++
++function c3Ready(state, ch, now) {
++  var confirmed = c3OutputChannels(ch);
++  if (!confirmed || state.c3Candidate !== confirmed || now < state.c3Last ||
++      now - state.c3Last > 1200) {
++    state.c3Candidate = confirmed;
++    state.c3Since = now;
++  }
++  state.c3Last = now;
++  // Two channels often appear briefly before eight. Preserve genuine stereo.
++  return confirmed && now - state.c3Since >= (ch === 2 ? 1000 : 250);
++}
++
+@@ -1709,0 +1754 @@
++      activeState.c3Candidate = 0;
+@@ -1748,0 +1794,2 @@
++          if (path.basename(ko) === "earc_avr_flag_5.4.268-329.ptl4tv.5.ko" &&
++              !c3Ready(activeState, ch, nowMs)) return;
+@@ -1793,0 +1841 @@
++          activeState.c3Candidate = 0;
+@@ -1804,0 +1853 @@
++    activeState.c3Candidate = 0;

@@ -70,14 +70,34 @@ static u32 orig_nonpcm;
 static u32 orig_rate;
 static u32 orig_ch;
 static u32 orig_acmod;
-static u32 orig_mute;
 #ifdef TARGET_O20N_ADEC_ES
+_Static_assert(TARGET_ARC_FMT_WORDS >= 3, "TARGET_ARC_FMT_WORDS must be >= 3");
 static u32 saved_arc_uid;
 static u32 saved_hdmi_uid;
 static u32 saved_hdmi_port;
 static u32 orig_hdmi_ch;
 static u32 orig_es_flag;
 static u32 orig_arc_fmt[TARGET_ARC_FMT_WORDS];
+
+static int restore_hdmi_pcm(u32 uid, u32 port, u32 pcm_ch)
+{
+    u32 pcm_mode[3] = { 0U, port, 0U };
+    int rc = ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, uid);
+    rc |= ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_PCM_CH, uid, 4, &pcm_ch);
+    rc |= ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_MODE, uid, 12, pcm_mode);
+    rc |= ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, uid);
+    return rc;
+}
+
+static int restore_arc_state(u32 arc_uid, u32 es_flag, u32 ch, const u32 *fmt)
+{
+    u32 b0_mode = 0U;
+    int rc = ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_ES_OUT, arc_uid, 4, &es_flag);
+    rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_BYTE0_MODE, arc_uid, 4, &b0_mode);
+    rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_CHANNELS, arc_uid, 4, &ch);
+    rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, arc_uid, TARGET_ARC_FMT_WORDS * 4U, fmt);
+    return rc;
+}
 
 static int find_active_hdmi_decoder(u32 *out_port, u32 *out_uid, u32 *out_pcm_ch)
 {
@@ -101,8 +121,7 @@ static int find_active_hdmi_decoder(u32 *out_port, u32 *out_uid, u32 *out_pcm_ch
         *out_port = inp - 5U;
         *out_uid = huid;
         if (out_pcm_ch) {
-            u32 pch = dec[0x68 / 4];
-            *out_pcm_ch = (pch == 2U || pch == 8U) ? pch : 0U;
+            *out_pcm_ch = dec[0x68 / 4];
         }
         return 1;
     }
@@ -148,10 +167,14 @@ int init_module(void)
     orig_rate   = *(volatile u32 *)VA_HAL_RATE;
     orig_ch     = *(volatile u32 *)VA_HAL_CH;
     orig_acmod  = *(volatile u32 *)VA_HAL_ACMOD;
-    orig_mute   = (*(volatile u32 *)VA_HAL_CS2 >> 18) & 1U;
+    u32 orig_mute = (*(volatile u32 *)VA_HAL_CS2 >> 18) & 1U;
 
     if (orig_rate != rate) {
         return -16; /* -EBUSY */
+    }
+    /* Never snapshot stale NONPCM=1 on fresh module load so cleanup cannot self-poison */
+    if (orig_nonpcm == 1U) {
+        orig_nonpcm = 0U;
     }
 
 #ifdef TARGET_O20N_ADEC_ES
@@ -166,11 +189,14 @@ int init_module(void)
     if (!find_active_hdmi_decoder(&active_hdmi_port, &active_hdmi_uid, &active_hdmi_ch)) {
         return -16; /* -EBUSY */
     }
+    if (active_hdmi_ch != 0U && active_hdmi_ch != channels) {
+        return -11; /* -EAGAIN: HDMI_IN channel count mismatch / transitioning */
+    }
 
     saved_arc_uid = arc_uid;
     saved_hdmi_uid = active_hdmi_uid;
     saved_hdmi_port = active_hdmi_port;
-    orig_hdmi_ch = active_hdmi_ch ? active_hdmi_ch : orig_ch;
+    orig_hdmi_ch = (active_hdmi_ch == 2U || active_hdmi_ch == 8U) ? active_hdmi_ch : orig_ch;
     orig_es_flag = *(volatile u32 *)VA_ARC_ES_FLAG;
     volatile u32 *arc_fmt_p = (volatile u32 *)VA_ARC_FMT;
     for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
@@ -187,33 +213,55 @@ int init_module(void)
         }
     }
 
+    /* Mute eARC TX before stopping/reconfiguring DSP0 HDMI_IN */
+    ((u32_fn)VA_SET_MUTE)(1);
+
     /* Switch DSP0 HDMI_IN from 32-bit PCM (0) to 2:1 16-bit ES packing (4:HBR for 8ch, 6:BYTE0 for 2ch) */
     u32 hdmi_mode_param[3] = { (channels == 8U) ? 4U : 6U, active_hdmi_port, 0U };
-    ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, active_hdmi_uid);
-    int hrc = ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_MODE, active_hdmi_uid, 12, hdmi_mode_param);
-    int s_rc = ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, active_hdmi_uid);
-    if (hrc != 0 || s_rc != 0) {
-        if (hrc == 0) {
-            u32 rollback_mode[3] = { 0U, active_hdmi_port, 0U };
-            ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_MODE, active_hdmi_uid, 12, rollback_mode);
-            ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, active_hdmi_uid);
-        }
+    if (((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, active_hdmi_uid) != 0) {
+        ((u32_fn)VA_SET_MUTE)(orig_mute);
         return -16; /* -EBUSY */
     }
-
-    saved = 1;
-    ((u32_fn)VA_SET_MUTE)(1);
+    int hrc = ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_MODE, active_hdmi_uid, 12, hdmi_mode_param);
+    int s_rc = (hrc == 0) ? ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, active_hdmi_uid) : -1;
+    if (hrc != 0 || s_rc != 0) {
+        if (restore_hdmi_pcm(active_hdmi_uid, active_hdmi_port, orig_hdmi_ch) == 0) {
+            ((u32_fn)VA_SET_MUTE)(orig_mute);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return -16; /* -EBUSY */
+    }
 
     /* Configure DSP1 ARC for ES [23:8] framing + valid-bit=1 + IEC-60958 CSD0/CSD1 */
     u32 es_out = 1U;
     u32 b0_mode = 1U;
     u32 arc_ch = channels;
     u32 new_fmt[TARGET_ARC_FMT_WORDS] = { 1U, rate, 2U };
-    ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, arc_uid);
-    ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_ES_OUT, arc_uid, 4, &es_out);
-    ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_BYTE0_MODE, arc_uid, 4, &b0_mode);
-    ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_CHANNELS, arc_uid, 4, &arc_ch);
-    ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, arc_uid, sizeof(new_fmt), new_fmt);
+    int arc_stop_rc = ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, arc_uid);
+    if (arc_stop_rc != 0) {
+        if (restore_hdmi_pcm(active_hdmi_uid, active_hdmi_port, orig_hdmi_ch) == 0) {
+            ((u32_fn)VA_SET_MUTE)(orig_mute);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return -16; /* -EBUSY */
+    }
+    int arc_rc = ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_ES_OUT, arc_uid, 4, &es_out);
+    arc_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_BYTE0_MODE, arc_uid, 4, &b0_mode);
+    arc_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_CHANNELS, arc_uid, 4, &arc_ch);
+    arc_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, arc_uid, sizeof(new_fmt), new_fmt);
+    if (arc_rc != 0) {
+        int h_rb = restore_hdmi_pcm(active_hdmi_uid, active_hdmi_port, orig_hdmi_ch);
+        int rb_rc = h_rb | restore_arc_state(arc_uid, orig_es_flag, orig_ch, orig_arc_fmt);
+        if (h_rb == 0) {
+            rb_rc |= ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, arc_uid);
+        }
+        if (rb_rc == 0) {
+            ((u32_fn)VA_SET_MUTE)(orig_mute);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return -16; /* -EBUSY */
+    }
+
     *(volatile u32 *)VA_ARC_ES_FLAG = es_out;
     for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
         arc_fmt_p[i] = new_fmt[i];
@@ -221,9 +269,29 @@ int init_module(void)
 
     ((u32x2_fn)VA_SET_FMT)(1, rate);
     ((u32x2_fn)VA_SET_CHAN)(channels, 2);
-    ((u32_fn)VA_SET_MUTE)(orig_mute);
     ((u32_fn)VA_SET_ON)(1);
-    ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, arc_uid);
+    if (((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, arc_uid) != 0) {
+        int h_rb = restore_hdmi_pcm(active_hdmi_uid, active_hdmi_port, orig_hdmi_ch);
+        int rb_rc = h_rb | restore_arc_state(arc_uid, orig_es_flag, orig_ch, orig_arc_fmt);
+        *(volatile u32 *)VA_ARC_ES_FLAG = orig_es_flag;
+        for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
+            arc_fmt_p[i] = orig_arc_fmt[i];
+        }
+        ((u32x2_fn)VA_SET_FMT)(orig_nonpcm, orig_rate);
+        ((u32x2_fn)VA_SET_CHAN)(orig_ch, orig_acmod);
+        ((u32_fn)VA_SET_ON)(1);
+        if (h_rb == 0) {
+            rb_rc |= ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, arc_uid);
+        }
+        if (rb_rc == 0) {
+            ((u32_fn)VA_SET_MUTE)(orig_mute);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return -16; /* -EBUSY */
+    }
+
+    saved = 1;
+    ((u32_fn)VA_SET_MUTE)(orig_mute);
     __asm__ volatile("dsb sy" ::: "memory");
 #else
     saved = 1;
@@ -231,8 +299,8 @@ int init_module(void)
     ((u32x2_fn)VA_SET_CHAN)(channels, 2);
     ((u32x2_fn)VA_SET_FMT)(1, rate);
     ((u32x2_fn)VA_SET_CHAN)(channels, 2);
-    ((u32_fn)VA_SET_MUTE)(orig_mute);
     ((u32_fn)VA_SET_ON)(1);
+    ((u32_fn)VA_SET_MUTE)(orig_mute);
 #endif
 
     klog("\0016earc_avr_flag: active ch=%u rate=%u CS0=0x%08x CTRL=0x%08x\n",
@@ -256,62 +324,75 @@ void cleanup_module(void)
     u32 cur_es = *(volatile u32 *)VA_ARC_ES_FLAG;
     volatile u32 *arc_fmt_p = (volatile u32 *)VA_ARC_FMT;
 
-    int same_stream = (cur_rate == rate && cur_ch == channels && (cur_nonpcm == 1U || cur_es == 1U));
-    int stale_es_after_drop = (!same_stream && cur_nonpcm == 0U &&
+    u32 cur_port = 0;
+    u32 cur_huid = 0;
+    u32 cur_hdmi_ch = 0;
+    int same_hdmi = find_active_hdmi_decoder(&cur_port, &cur_huid, &cur_hdmi_ch) &&
+                    cur_port == saved_hdmi_port && cur_huid == saved_hdmi_uid;
+    u32 cur_arc_uid = *(volatile u32 *)VA_ARC_UID;
+    int same_arc = (cur_arc_uid == saved_arc_uid);
+
+    int same_stream = (cur_rate == rate && cur_ch == channels &&
+                       (cur_nonpcm == 1U || cur_es == 1U));
+    int stale_es_after_drop = (!same_stream &&
                                (cur_es == 1U || (arc_fmt_p[0] == 1U && arc_fmt_p[1] == rate)));
+    /* A replacement stream can have identical rate, channel count and ES.
+     * Never touch its HAL if neither saved DSP instance still belongs to us. */
+    if (!same_hdmi && !same_arc)
+        return;
+    int restore_hal = same_stream && (same_hdmi || same_arc);
 
     if (same_stream || stale_es_after_drop) {
-        if (same_stream) {
+        u32 cur_mute = (*(volatile u32 *)VA_HAL_CS2 >> 18) & 1U;
+        int h_rb = 0;
+        int rb_rc = 0;
+        if (restore_hal) {
             ((u32_fn)VA_SET_MUTE)(1);
         }
 
-        u32 cur_port = 0;
-        u32 cur_huid = 0;
-        u32 cur_hdmi_ch = 0;
-        if (find_active_hdmi_decoder(&cur_port, &cur_huid, &cur_hdmi_ch) &&
-            cur_port == saved_hdmi_port && cur_huid == saved_hdmi_uid) {
+        if (same_hdmi) {
             u32 pcm_ch = same_stream
                 ? (orig_hdmi_ch ? orig_hdmi_ch : orig_ch)
-                : (cur_hdmi_ch ? cur_hdmi_ch : ((cur_ch == 2U || cur_ch == 8U) ? cur_ch : 2U));
-            u32 pcm_mode[3] = { 0U, saved_hdmi_port, 0U };
-            ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, saved_hdmi_uid);
-            ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_PCM_CH, saved_hdmi_uid, 4, &pcm_ch);
-            ((imc_param_fn)VA_IMC_PARAM)(HDMI_CMD_SET_MODE, saved_hdmi_uid, 12, pcm_mode);
-            ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, saved_hdmi_uid);
+                : ((cur_hdmi_ch == 2U || cur_hdmi_ch == 8U)
+                    ? cur_hdmi_ch
+                    : ((cur_ch == 2U || cur_ch == 8U) ? cur_ch : 2U));
+            h_rb = restore_hdmi_pcm(saved_hdmi_uid, saved_hdmi_port, pcm_ch);
+            rb_rc |= h_rb;
         }
 
         u32 es_out = same_stream ? orig_es_flag : 0U;
-        u32 b0_mode = 0U;
-        u32 cur_arc_uid = *(volatile u32 *)VA_ARC_UID;
-        if (cur_arc_uid == saved_arc_uid) {
-            ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, saved_arc_uid);
-            ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_ES_OUT, saved_arc_uid, 4, &es_out);
-            ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_BYTE0_MODE, saved_arc_uid, 4, &b0_mode);
+        if (same_arc) {
+            rb_rc |= ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_STOP, saved_arc_uid);
             if (same_stream) {
-                u32 ch = orig_ch;
-                ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_CHANNELS, saved_arc_uid, 4, &ch);
-                ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, saved_arc_uid, sizeof(orig_arc_fmt), orig_arc_fmt);
+                rb_rc |= restore_arc_state(saved_arc_uid, es_out, orig_ch, orig_arc_fmt);
                 for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
                     arc_fmt_p[i] = orig_arc_fmt[i];
                 }
-            } else if (arc_fmt_p[0] == 1U && arc_fmt_p[1] == rate) {
-                u32 pcm_fmt[TARGET_ARC_FMT_WORDS] = { 0U, cur_rate ? cur_rate : 48000U, 2U };
-                ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, saved_arc_uid, sizeof(pcm_fmt), pcm_fmt);
-                for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
-                    arc_fmt_p[i] = pcm_fmt[i];
+            } else {
+                u32 b0_mode = 0U;
+                rb_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_ES_OUT, saved_arc_uid, 4, &es_out);
+                rb_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_BYTE0_MODE, saved_arc_uid, 4, &b0_mode);
+                if (arc_fmt_p[0] == 1U && arc_fmt_p[1] == rate) {
+                    u32 pcm_fmt[TARGET_ARC_FMT_WORDS] = { 0U, cur_rate ? cur_rate : 48000U, 2U };
+                    rb_rc |= ((imc_param_fn)VA_IMC_PARAM)(ARC_CMD_OUT_FORMAT, saved_arc_uid, sizeof(pcm_fmt), pcm_fmt);
+                    for (int i = 0; i < TARGET_ARC_FMT_WORDS; i++) {
+                        arc_fmt_p[i] = pcm_fmt[i];
+                    }
                 }
             }
             *(volatile u32 *)VA_ARC_ES_FLAG = es_out;
         }
 
-        if (same_stream) {
+        if (restore_hal) {
             ((u32x2_fn)VA_SET_FMT)(orig_nonpcm, orig_rate);
             ((u32x2_fn)VA_SET_CHAN)(orig_ch, orig_acmod);
-            ((u32_fn)VA_SET_MUTE)(orig_mute);
             ((u32_fn)VA_SET_ON)(1);
         }
-        if (cur_arc_uid == saved_arc_uid) {
-            ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, saved_arc_uid);
+        if (same_arc && (!same_hdmi || h_rb == 0)) {
+            rb_rc |= ((imc_cmd_fn)VA_IMC_CMD)(AIMC_CMD_START, saved_arc_uid);
+        }
+        if (restore_hal && rb_rc == 0) {
+            ((u32_fn)VA_SET_MUTE)(cur_mute);
         }
         __asm__ volatile("dsb sy" ::: "memory");
     }
@@ -324,12 +405,13 @@ void cleanup_module(void)
         *(volatile u32 *)VA_HAL_RATE == rate &&
         *(volatile u32 *)VA_HAL_NONPCM == 1 &&
         *(volatile u32 *)VA_HAL_CH == channels) {
+        u32 cur_mute = (*(volatile u32 *)VA_HAL_CS2 >> 18) & 1U;
         ((u32_fn)VA_SET_MUTE)(1);
         ((u32x2_fn)VA_SET_CHAN)(orig_ch, orig_acmod);
         ((u32x2_fn)VA_SET_FMT)(orig_nonpcm, orig_rate);
         ((u32x2_fn)VA_SET_CHAN)(orig_ch, orig_acmod);
-        ((u32_fn)VA_SET_MUTE)(orig_mute);
         ((u32_fn)VA_SET_ON)(1);
+        ((u32_fn)VA_SET_MUTE)(cur_mute);
     }
 #endif
 }
@@ -371,6 +453,18 @@ static int param_get_hw_uint(char *buf, const void *kp)
     return param_get_uint(buf, kp);
 }
 
+static int param_get_hw_mute(char *buf, const void *kp)
+{
+    (void)kp;
+    if (!saved) {
+        return -16; /* -EBUSY */
+    }
+    buf[0] = (((*(volatile u32 *)VA_HAL_CS2) >> 18) & 1U) ? '1' : '0';
+    buf[1] = '\n';
+    buf[2] = '\0';
+    return 2;
+}
+
 struct target_param_ops {
     unsigned int flags;
     int (*set)(const char *, const void *);
@@ -380,6 +474,7 @@ struct target_param_ops {
 
 static const struct target_param_ops uint_ops = { 0, param_set_uint, param_get_uint, (void *)0 };
 static const struct target_param_ops uint_ro_ops = { 0, param_set_readonly, param_get_hw_uint, (void *)0 };
+static const struct target_param_ops mute_ro_ops = { 0, param_set_readonly, param_get_hw_mute, (void *)0 };
 
 struct target_param {
     const char *name;
@@ -398,6 +493,11 @@ static const struct target_param params[]
     { "rate",      &__this_module, &uint_ops,    0400, -1, 0, &rate },
     { "hw_nonpcm", &__this_module, &uint_ro_ops, 0400, -1, 0, (void *)VA_HAL_NONPCM },
     { "hw_rate",   &__this_module, &uint_ro_ops, 0400, -1, 0, (void *)VA_HAL_RATE },
+    { "hw_mute",   &__this_module, &mute_ro_ops, 0400, -1, 0, (void *)0 },
+    { "hw_ch",     &__this_module, &uint_ro_ops, 0400, -1, 0, (void *)VA_HAL_CH },
+#ifdef VA_ARC_ES_FLAG
+    { "hw_arc_es", &__this_module, &uint_ro_ops, 0400, -1, 0, (void *)VA_ARC_ES_FLAG },
+#endif
 };
 
 static const char mod_desc[] __attribute__((section(".modinfo"), used)) =

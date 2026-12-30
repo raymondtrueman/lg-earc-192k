@@ -1,14 +1,14 @@
 {
   "id": "io.earc192k.unlock",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "type": "web",
   "title": "eARC 192 kHz Unlock",
   "appDescription": "Unlock TrueHD Atmos & DD+ 7.1 passthrough over LG OLED eARC to Sonos & eARC receivers",
   "iconUri": "icon130.png",
   "rootRequired": true,
-  "ipkUrl": "io.earc192k.unlock_1.0.8_all.ipk",
-  "ipkSize": 83604,
+  "ipkUrl": "io.earc192k.unlock_1.0.9_all.ipk",
+  "ipkSize": 101482,
   "ipkHash": {
-    "sha256": "1f630b1b885ba8e94feb25aebb409b1923c4e5ef091f61929d631e3a7fe14ce7"
+    "sha256": "646ca3b446ddea1782fe76250564aa908e578166a6be1f432e15a496eb00eaa4"
   }
 }

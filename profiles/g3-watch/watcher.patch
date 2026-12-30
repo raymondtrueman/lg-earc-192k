@@ -1,0 +1,80 @@
+--- a/earc_192k.js
++++ b/earc_192k.js
+@@ -1702,0 +1703,53 @@
++// G3 O22N: HDMI can report 192 kHz before the DSP and eARC TX finish switching.
++// Only admit a new load after the same live channel layout survives a poll.
++function g3OutputChannels(ch) {
++  try {
++    var hdmi = fs.readFileSync("/proc/lgtv-driver/audio/hdmi", "utf8");
++    if (!/^HDMIConnected=1$/m.test(hdmi) || !/^AudioData=1$/m.test(hdmi) ||
++        !/^Codec=PCM$/m.test(hdmi) || !/^SamplingRate=192000$/m.test(hdmi)) return 0;
++    var out = fs.readFileSync("/proc/lgtv-driver/audio/sndout", "utf8");
++    var arc = (out.split("[ARC]")[1] || "").split("\n[")[0];
++    var earc = (out.split("[EARC]")[1] || "").split("\n[")[0];
++    if (!/^Open=1\s*$/m.test(arc) || !/^Connect=1\s*$/m.test(arc) ||
++        !/^OutputCodec=Pass-Through\s*$/im.test(arc) ||
++        !/^EArcOnOff=On\s*$/im.test(earc) || parseSndoutEarcChannels(out) !== ch) return 0;
++    var found = 0;
++    for (var i = 0; i < 2; i++) {
++      var base = "/proc/aaudio/processors/dsp0/hdmi" + i;
++      if (!fs.existsSync(base)) continue;
++      var entries = fs.readdirSync(base);
++      for (var j = 0; j < entries.length; j++) {
++        if (!/^[0-9a-f]+$/i.test(entries[j])) continue;
++        var prop = fs.readFileSync(path.join(base, entries[j], "prop"), "utf8");
++        if (!/^start=\(int\)1$/m.test(prop)) continue;
++        var count = /^channel-num=\(int\)(2|8)$/m.exec(prop);
++        if (found || !count || Number(count[1]) !== ch ||
++            !/^sampling-freq=\(int\)192000$/m.test(prop)) return 0;
++        found = ch;
++      }
++    }
++    return found;
++  } catch (e) { return 0; }
++}
++
++function g3Ready(state, ch, now) {
++  var confirmed = g3OutputChannels(ch);
++  if (!confirmed || state.g3Candidate !== confirmed || now < state.g3Last ||
++      now - state.g3Last > 1200) {
++    state.g3Candidate = confirmed;
++    state.g3Since = now;
++  }
++  state.g3Last = now;
++  // Two channels often appear briefly before eight. Preserve genuine stereo.
++  return confirmed && now - state.g3Since >= (ch === 2 ? 1000 : 250);
++}
++
++
++function g3Helper(ko) {
++  if (path.basename(ko) !== 'earc_avr_flag_6.12.44-352.ko') return false;
++  try {
++    return sha256Hex(fs.readFileSync(ko)) ===
++      '56959afd0aadc02b1718b1a4371dd93185eb4955eb7edb5c29bc7a817325d0f8';
++  } catch (e) { return false; }
++}
++
+@@ -1709,0 +1763 @@
++      activeState.g3Candidate = activeState.g3Mismatch = 0;
+@@ -1730,0 +1785 @@
++            activeState.g3Candidate = activeState.g3Mismatch = 0;
+@@ -1755,0 +1811,15 @@
++          // Do not tear down a working helper on a transient channel count.
++          if (g3Helper(ko) && !g3Ready(activeState, ch, nowMs)) {
++            if (!loaded) return;
++            if (!activeState.g3Mismatch || nowMs < activeState.g3Mismatch) {
++              activeState.g3Mismatch = nowMs;
++            }
++            // Bound retention if the old stream never converges.
++            if (nowMs - activeState.g3Mismatch >= 1500 && unloadAvrModuleUnlocked(false)) {
++              activeState.channels = 0;
++              activeState.g3Mismatch = 0;
++              appendDiagEvent("avr_unload", "unstable G3 channels");
++            }
++            return;
++          }
++          activeState.g3Mismatch = 0;
+@@ -1793,0 +1864 @@
++          activeState.g3Candidate = activeState.g3Mismatch = 0;
+@@ -1804,0 +1876 @@
++    activeState.g3Candidate = activeState.g3Mismatch = 0;
