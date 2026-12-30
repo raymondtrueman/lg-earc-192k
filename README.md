@@ -280,13 +280,12 @@ watcher checks the firmware image, helper and active HDMI input before briefly
 sampling the driver log. It requires two fresh matching DTS-HD observations.
 The log stays on the TV.
 
-The driver controls are shared across HDMI inputs. The watcher requests eight
-channels before switching to HBR, verifies the input and eARC output and
+The driver controls are shared across HDMI inputs. The watcher requests eight channels before switching to HBR, verifies the input and eARC output and
 releases the controls on stream loss. A child process handles watcher exit
 or timeout. Switching tracks or seeking can take several seconds to reacquire.
 Keep the receiver volume down while testing. Stop playback if you hear static.
 
-Tested on HDMI 4 with eARC on HDMI 2 and a Denon AVR-X3700H. Other input
+Tested with eARC on HDMI 2 and a Denon AVR-X3700H. Other input
 ports use the EDID mapping and have only been tested with fixtures.
 Run `node tests/gx-dts.js` from the repository root for the offline tests.
 Rebuilding the GX target updates the watcher's helper checksum. The firmware
