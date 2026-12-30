@@ -1,18 +1,14 @@
 # lg-earc-192k
 
-Homebrew Channel app for rooted LG webOS TVs that gets Dolby TrueHD Atmos and Dolby Digital Plus 7.1 through the TV and out over eARC, to a Sonos bar or an AV receiver. No HDMI splitter or EDID emulator in the chain.
-
-Out of the box an LG OLED tells every HDMI source that it only accepts LPCM up to 48 kHz. TrueHD and DD+ 7.1 ride in a carrier that looks like 8-channel 192 kHz audio, so the source (Apple TV 4K in my case) gives up and decodes to PCM. This app patches the LPCM entry in the EDID of each HDMI input so the source is allowed to send the real thing. Video capabilities (4K, 120 Hz, VRR, Dolby Vision, HDR10) are not touched.
-
-This matters for players that tunnel the compressed bitstream (TrueHD Atmos, DD+ 7.1, DTS-HD) inside a 192 kHz LPCM carrier. Stock tvOS streaming apps send decoded multichannel LPCM or Dolby MAT, which an LG already passes over eARC without any of this.
+This Homebrew Channel app lets supported LG webOS TVs advertise additional HDMI audio capabilities to connected devices. It requires a rooted TV and a compatible eARC receiver or soundbar. Video settings stay unchanged.
 
 It needs root, it runs as root, and it writes to an LG driver interface that isn't a public API. No warranty. If that makes you nervous, read "How it works" and "What it won't do" first.
 
 ## Fork baseline · 1.0.9 GX01
 
-This fork combines Leon's 1.0.9 DTS lock changes with eight-channel recovery, event-driven monitoring, a memory watchdog and guarded kernel cleanup. The GX reference is HDMI 4 through HDMI 2 eARC to a Denon X3700H. Zappy build 866 with Direct Receiver Audio held the expected sampled input during repeated DTS:X, DTS-HD MA and TrueHD Atmos seeks. Receiver polling cannot measure audible latency.
+This version improves audio recovery after input changes and adds memory monitoring and cleanup safeguards for the GX.
 
-The GX payload verified on the TV used the existing 1.0.8 app shell. The rebuilt 1.0.9 package below contains that watcher and GX module. The full IPK was checked offline. Other bundled targets passed ABI checks only in this build.
+The GX watcher and module below were tested on a TV with the 1.0.8 app shell. The 1.0.9 package was verified offline. The other bundled modules passed ABI checks only.
 
 | GX file | SHA-256 |
 | --- | --- |
@@ -35,7 +31,7 @@ Run `node tests/gx-dts.js`, `node tests/gx-standby-ipc.js` and `python tests/gx-
 | DTS-HD MA / DTS:X | 7.1 LPCM on Sonos | 7.1 LPCM on Sonos, bitstream to an AV receiver with AV Receiver Fix on |
 | 4K / 120 Hz / Dolby Vision / HDR10 | native | native, unchanged |
 
-What you actually hear still depends on the player app sending that format and the bar or receiver being able to decode it.
+Available formats depend on the HDMI source, TV firmware and connected audio equipment.
 
 ## Requirements
 
@@ -56,11 +52,11 @@ Grab `io.earc192k.unlock_1.0.9_all.ipk` from [`dist/`](dist/) and install it wit
 ares-install io.earc192k.unlock_1.0.9_all.ipk
 ```
 
-Then open "eARC 192 kHz Unlock" from the app list. First launch copies the payload to `/var/lib/earc-192k`, adds a boot hook and turns the unlock on. On TVs with Python it then pulses hot-plug detect (HPD) on the connected inputs, which makes the source re-read the EDID as if the cable had been replugged. If the source was asleep, wake it and start playback. On older sets without Python (webOS 5 and 6: CX, C1) the app tells you to unplug the source's HDMI cable for 3 seconds once. Same if it still sends PCM: press "Reconnect Apple TV HDMI" or replug.
+Open **eARC 192 kHz Unlock** on the TV. First launch copies the payload to `/var/lib/earc-192k`, adds a boot hook and enables the unlock. Wake the HDMI source. If the TV cannot refresh the connection automatically, disconnect the source cable for three seconds and reconnect it.
 
 ```
-size    83604 bytes
-sha256  1f630b1b885ba8e94feb25aebb409b1923c4e5ef091f61929d631e3a7fe14ce7
+size    101482 bytes
+sha256  646ca3b446ddea1782fe76250564aa908e578166a6be1f432e15a496eb00eaa4
 ```
 
 ### Over SSH
@@ -76,7 +72,7 @@ sh install.sh
 Cabling: source into any HDMI input other than the eARC one, bar or receiver on the eARC port.
 
 ```
-Apple TV 4K --> LG HDMI in        LG HDMI eARC --> Sonos / AV receiver
+HDMI source --> LG HDMI input        LG eARC port --> Soundbar or AV receiver
 ```
 
 On the TV, under Settings > Sound (the "Auto-Fix LG Sound Settings" button in the app sets all four):
@@ -88,12 +84,7 @@ On the TV, under Settings > Sound (the "Auto-Fix LG Sound Settings" button in th
 | Advanced > Digital Sound Output | Pass Through |
 | Advanced > HDMI Input Audio Format | Bitstream |
 
-On the Apple TV, under Settings > Video and Audio > Audio Format:
-
-| Setting | Value |
-| --- | --- |
-| Change Format | Off |
-| Continuous Audio Connection | Off |
+Check the audio output settings on the HDMI source and select a format supported by the receiver.
 
 ## The app
 
@@ -101,9 +92,9 @@ One screen. Magic Remote pointer works, so do arrow keys and OK.
 
 `TrueHD Atmos & DD+ 7.1 Passthrough` is the main switch and defaults to on. Leave it on for Sonos and any other eARC bar. Switching it off puts the stock EDID back straight away.
 
-`AV Receiver Fix` defaults to off. It is for Denon, Marantz, Yamaha and Sony style receivers (including wireless eARC systems like the Bravia Theatre Quad) that play static or show "Multi Ch PCM" when they get TrueHD or DTS-HD this way. While a 192 kHz stream is passing it loads a small kernel module so the receiver treats the stream as bitstream. It works together with the main switch or on its own, for receivers that already advertise 8-channel 192 kHz LPCM. The switch shows `Armed (On)` while waiting for a stream, `Active Now` while the flag is being applied, and `Load Failed` with the reason if the module would not load. Leave it off for Sonos. Also switch it off before playing real uncompressed 192 kHz PCM music, because that gets flagged as bitstream too.
+**AV Receiver Fix** is optional and defaults to off. Use it only with a compatible receiver and a verified firmware profile. The switch shows `Armed (On)`, `Active Now` or `Load Failed`. Leave it off for Sonos and disable it before playing uncompressed 192 kHz PCM music. An incorrect setting can cause static.
 
-`Reconnect Apple TV HDMI` pulses HPD on every connected input except the eARC port, so the source renegotiates and re-reads the EDID. Same effect as pulling the cable. The picture drops for a moment. On TVs without Python it can't do this and asks you to replug instead.
+The **Reconnect** control refreshes all connected HDMI inputs except the eARC port. The picture briefly drops. If the control is unavailable, reconnect the source cable manually.
 
 `Auto-Fix LG Sound Settings` applies the four TV settings above.
 
@@ -144,11 +135,7 @@ LG eARC 192 kHz Unlocker v1.0.9
 
 For each input the payload reads the EDID from `portN/edid_file_rw` under the driver's procfs directory (`/proc/lg/hdmi20` on most sets) and checks the header and every block checksum. If anything is off it leaves that port alone.
 
-It then walks the CTA-861 extension blocks for LPCM Short Audio Descriptors. The one with the most channels is raised to 8 channels. Every LPCM descriptor gets all sample rates from 32 to 192 kHz and 16/20/24 bit. On a typical LG that is `0f 07 07` becoming `0f 7f 07`. The block checksum is recalculated, the EDID is written back, and the port is read again to confirm the write took.
-
-A source only reads the EDID when it sees a hot-plug, so after a successful write (and after a revert) the payload pulses HPD on that input if something is plugged into it. This goes through LG's `hdmi20_v4l2` video device and needs an ioctl, which Node can't issue on its own, so the payload runs a small embedded Python helper when the TV has `python3` or `python`. The helper looks through `/sys/class/video4linux`, checks with a get-only `VIDIOC_G_EXT_CTRLS` call that the node answers the HDMI HPD control, and then sends the restart-HPD command with `VIDIOC_S_EXT_CTRLS`. Both 32-bit and 64-bit webOS userlands are handled. Without Python, or if no such node is found, nothing is pulsed and you have to replug the cable. Upgrading from 1.0.2 or older triggers one pulse on first launch, because those versions unlocked without it.
-
-No other byte changes. Video modes, HDR, VRR and the bitstream descriptors stay as they were.
+The app updates the audio capabilities reported by each eligible HDMI input, verifies the result and requests a new HDMI handshake where supported. Video modes, HDR and VRR stay unchanged.
 
 The patch is only applied while all of this is true, and it is reverted when any of it stops being true:
 
@@ -185,11 +172,7 @@ The UI can only pass a fixed allow-list of flags to the payload.
 
 Nothing is written to the firmware image. Writes go to the driver's runtime EDID interface and to the app's own files under `/var/lib/earc-192k`.
 
-AV Receiver Fix is the one part that is not plain userland. It loads a kernel module, `earc_avr_flag`, built for one exact kernel release. It is off by default, only loaded while a 192 kHz PCM-carried stream is active, and unloaded when the stream stops or the toggle goes off.
-
-The module calls four functions of LG's eARC audio HAL at fixed addresses, because they are not exported symbols. Before calling anything it compares the first 48 bytes of each function (12 instructions, which covers the frame setup and the data offsets the function uses) against a fingerprint and refuses to load (`-EINVAL`) on any difference, so a build for the wrong firmware does nothing. It also refuses to load (`-EBUSY`) unless the eARC link is already running at the requested sample rate, or, where the target knows the flag, if the eARC transmitter is off or suspended. On unload it puts the saved HAL state back, unless webOS has already moved the transmitter on to another stream. What it changes is the IEC 60958 channel status: the non-audio bit is set and, for 8-channel 192 kHz, the HBR frame rate is signalled. The module also exposes two read-only values, `hw_nonpcm` and `hw_rate`, under `/sys/module/earc_avr_flag/parameters/`. They can't be read until the fingerprint check has passed. The watcher reads them to notice when LG's audio service resets the flag mid-session (pause, seek) and re-applies it.
-
-The C1 module (`4.4.84`) has to do more than the other two. That SoC has no single HAL call for the flag, so besides the HAL functions it sends commands to LG's audio decoder and writes one flag word in kernel memory directly. The same fingerprint gate applies, but there is more that can go wrong on a firmware it wasn't built for.
+The optional AV Receiver Fix uses a firmware-specific kernel module. A matching kernel version alone is insufficient. The helper checks the driver before applying changes. If those checks fail, leave the fix disabled and review the firmware profile. On unload, the helper restores saved state only where the stream still matches.
 
 ## Troubleshooting
 
@@ -198,7 +181,7 @@ The C1 module (`4.4.84`) has to do more than the other two. That SoC has no sing
 | Standby: Waiting for active eARC connection | The sink is on ARC, not eARC, or it is off. eARC Support has to be On and the cable has to be in the TV's eARC port. |
 | Standby: LG Pass-Through setting needed | Press Auto-Fix LG Sound Settings. |
 | Standby: HDMI Input Audio Format is set to PCM | Same button. It sets every input to Bitstream. |
-| Ports say Ready, source still sends PCM | Press Reconnect Apple TV HDMI, or unplug the HDMI cable for 3 seconds. Then check the two Apple TV settings. |
+| Ports say Ready, source still sends PCM | Refresh the HDMI connection and check the source audio settings. |
 | "node runtime not found on this TV" | No `node` on `PATH`, in `/usr/bin` or in `/opt/bin`. |
 | "Homebrew Channel root service unavailable" or "Enable Root execution" | Enable Root execution in Homebrew Channel settings, reboot the TV. |
 | "This LG TV model does not expose /proc HDMI EDID controls" | This firmware has no interface the app can use. |
@@ -235,7 +218,7 @@ Full list in [CHANGELOG.md](CHANGELOG.md). 1.0.4, 1.0.6 and 1.0.7 were developme
 **1.0.3**
 
 - HDMI handshake is refreshed automatically (HPD pulse) whenever an input is unlocked or reverted, and once when upgrading from 1.0.2 or older. No more replugging the cable.
-- New "Reconnect Apple TV HDMI" button, and `--pulse-hpd` on the command line.
+- Added HDMI reconnection from the app and the `--pulse-hpd` command line option.
 - eARC detection falls back to `/proc/lgtv-driver/audio/sndout`, and sound settings are read by full category, so webOS 22 sets (C2 / C3 / G3) no longer show an active eARC link as ARC.
 
 **1.0.2**
@@ -289,22 +272,7 @@ dist/                            built package and manifest
 
 ### GX input recovery
 
-On the tested GX build (`4.4.84-219.jcl4tvmr.6`), the HDMI driver can report
-`NO_AUDIO` for a 192 kHz DTS-HD carrier. With AV Receiver Fix enabled, the
-watcher checks the firmware image, helper and active HDMI input before briefly
-sampling the driver log. It requires two fresh matching DTS-HD observations.
-The log stays on the TV.
-
-The driver controls are shared across HDMI inputs. The watcher requests eight channels before switching to HBR, verifies the input and eARC output and
-releases the controls on stream loss. A child process handles watcher exit
-or timeout. Switching tracks or seeking can take several seconds to reacquire.
-Keep the receiver volume down while testing. Stop playback if you hear static.
-
-Tested with eARC on HDMI 2 and a Denon AVR-X3700H. Other input
-ports use the EDID mapping and have only been tested with fixtures.
-Run `node tests/gx-dts.js` from the repository root for the offline tests.
-Rebuilding the GX target updates the watcher's helper checksum. The firmware
-image checksum stays pinned.
+GX recovery is specific to the verified firmware and helper for `4.4.84-219.jcl4tvmr.6`. The driver shares controls across HDMI inputs. Stop playback if you hear static. Other input mappings have only been tested with fixtures. Rebuilding the GX target updates the helper checksum and preserves the firmware check.
 
 ### Kernel module
 
@@ -321,9 +289,7 @@ python3 build_ipk.py
 
 ## No root?
 
-The 48 kHz formats need nothing. With the cabling and settings above, a stock LG already passes DTS 5.1, Dolby Digital 5.1, streaming Atmos (DD+) and 7.1 LPCM to Sonos.
-
-TrueHD Atmos without root takes an inline HDMI 2.1 EDID emulator between source and TV, loaded with a copy of your TV's EDID where the LPCM Short Audio Descriptor is changed from `0f 07 07` to `0f 7f 07` and the CTA extension block checksum is recalculated. Same edit this app makes.
+Without root, use the audio formats supported by the TV and connected eARC device. Check the TV manual for model-specific passthrough support.
 
 ## License
 
